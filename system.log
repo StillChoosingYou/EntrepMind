@@ -1,0 +1,5 @@
+2026-12-18 21:25:03,333 [INFO] 9599_POS: AUDIT: GCash Receipt Uploaded | {"details": "Order A8467960: \u20b156.46 via GCASH (Ref: 422455955) \u2014 awaiting staff verification", "ip": "127.0.0.1"}
+2026-12-18 21:25:03,503 [INFO] 9599_POS: AUDIT: GCash Payment Rejected | {"details": "Order A8467960: rejected by Employee \u2014 Blurry screenshot", "ip": "127.0.0.1"}
+2026-12-18 21:25:03,546 [INFO] 9599_POS: AUDIT: GCash Receipt Re-uploaded | {"details": "Order A8467960: new receipt submitted (Ref: 422455956)", "ip": "127.0.0.1"}
+2026-12-18 21:25:03,618 [INFO] 9599_POS: AUDIT: GCash Payment Verified | {"details": "Order A8467960: \u20b156.46 verified by Employee (Ref: 422455956)", "ip": "127.0.0.1"}
+2026-12-18 21:25:03,691 [INFO] 9599_POS: AUDIT: Order Updated by Customer | {"details": "Code: A8467960, +\u20b135.00 (1 item(s)) via Gcash", "ip": "127.0.0.1"}

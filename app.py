@@ -820,6 +820,8 @@ class Reservation(db.Model):
     patron_address = db.Column(db.String(300), nullable=True, default='')
     is_paid = db.Column(db.Boolean, default=False, nullable=False)
     partial_amount_paid = db.Column(db.Float, nullable=True, default=0.0)   # amount sent online for partial payments
+    payment_method = db.Column(db.String(30), nullable=True, default='cash')
+    payment_ref = db.Column(db.String(80), nullable=True, default='')
     user_agent = db.Column(db.String(300), nullable=True, default='')
     ip_address = db.Column(db.String(60), nullable=True, default='')
     infusions = db.relationship('Infusion', backref='reservation', lazy=True, cascade="all, delete-orphan")
@@ -1064,6 +1066,10 @@ class OrderMeta(db.Model):
     prepayment_amount = db.Column(db.Float, default=0.0)
     prepayment_collected = db.Column(db.Boolean, default=False)
     has_pickup_photo = db.Column(db.Boolean, default=False)
+    has_payment_proof = db.Column(db.Boolean, default=False)
+    payment_verified = db.Column(db.Boolean, default=False)
+    payment_verified_by = db.Column(db.String(60), nullable=True, default='')
+    payment_rejected_reason = db.Column(db.String(300), nullable=True, default='')
     prev_status = db.Column(db.String(50), nullable=True, default='')   # tracks last status for no-show detection
     paymongo_source_id = db.Column(db.String(100), nullable=True, default='')  # PayMongo GCash source ID
     created_at = db.Column(db.DateTime, default=get_ph_time)
@@ -1075,6 +1081,19 @@ class OrderPickupPhoto(db.Model):
     reservation_id = db.Column(db.Integer, db.ForeignKey('reservations.id'), nullable=False)
     photo_data = db.Column(db.Text, nullable=False)   # base64-encoded image
     taken_by = db.Column(db.String(50), nullable=True, default='Staff')
+    created_at = db.Column(db.DateTime, default=get_ph_time)
+
+class OrderPaymentProof(db.Model):
+    """Uploaded GCash/online payment receipt screenshot for staff verification."""
+    __tablename__ = 'order_payment_proofs'
+    id = db.Column(db.Integer, primary_key=True)
+    reservation_id = db.Column(db.Integer, db.ForeignKey('reservations.id'), nullable=False, index=True)
+    payment_method = db.Column(db.String(30), nullable=False, default='gcash')
+    reference_no = db.Column(db.String(80), nullable=True, default='')
+    screenshot_data = db.Column(db.Text, nullable=False)  # base64 data URL
+    status = db.Column(db.String(30), nullable=False, default='pending')  # pending | verified | rejected
+    reviewed_by = db.Column(db.String(60), nullable=True, default='')
+    review_note = db.Column(db.String(300), nullable=True, default='')
     created_at = db.Column(db.DateTime, default=get_ph_time)
 
 class PhoneOTP(db.Model):
@@ -5273,9 +5292,26 @@ function renderOrders(){
   // ── Re-render HTML ───────────────────────────────────────────────────────
   tbody.innerHTML=orders.map(o=>{
     const isOnline=o.source==='Online';
-    const sourceBadge=isOnline
+    const payMethod=(o.payment_method||'cash').toLowerCase();
+    let payBadge='';
+    if(payMethod==='gcash'||o.has_payment_proof){
+      if(o.payment_verified||o.is_paid){
+        payBadge='<span class="badge" style="background:#dcfce7;color:#166534;font-size:0.62rem;margin-top:3px;display:inline-block;">💙 GCash Verified</span>';
+      }else if(o.payment_proof_status==='rejected'){
+        payBadge=`<button type="button" onclick="event.stopPropagation();openEmpProofModal(${o.id})" style="margin-top:3px;padding:2px 7px;border-radius:10px;border:1px solid #fecaca;background:#fee2e2;color:#991b1b;font-size:0.62rem;font-weight:800;cursor:pointer;display:inline-block;">❌ Rejected</button>`;
+      }else if(o.has_payment_proof){
+        payBadge=`<button type="button" onclick="event.stopPropagation();openEmpProofModal(${o.id})" style="margin-top:3px;padding:2px 8px;border-radius:10px;border:1px solid #93c5fd;background:#dbeafe;color:#1d4ed8;font-size:0.63rem;font-weight:900;cursor:pointer;display:inline-block;">🧾 Verify GCash</button>`;
+      }else{
+        payBadge='<span class="badge" style="background:#fef3c7;color:#92400e;font-size:0.62rem;margin-top:3px;display:inline-block;">⏳ GCash Pending</span>';
+      }
+    }else if(o.partial_amount_paid>0){
+      payBadge=`<span class="badge" style="background:#ede9fe;color:#5b21b6;font-size:0.62rem;margin-top:3px;display:inline-block;">🔀 Partial ₱${Number(o.partial_amount_paid).toFixed(0)}</span>`;
+    }else{
+      payBadge='<span class="badge" style="background:#f5f5f4;color:#57534e;font-size:0.62rem;margin-top:3px;display:inline-block;">💵 Cash</span>';
+    }
+    const sourceBadge=(isOnline
       ?'<span class="badge badge-online" style="font-size:0.67rem;">🌐 Online</span>'
-      :'<span class="badge badge-walkin" style="font-size:0.67rem;">🚶 Walk-In</span>';
+      :'<span class="badge badge-walkin" style="font-size:0.67rem;">🚶 Walk-In</span>') + '<br>' + payBadge;
     const itemsSummary=o.items.map(i=>escapeHTML(i.foundation+(i.size&&i.size!=='16 oz'?' ('+i.size+')':''))).join(', ');
     const cls=statusClass[o.status]||'sel-waiting';
     const isAwaiting=o.status==='Awaiting Customer';
@@ -5304,6 +5340,7 @@ function renderOrders(){
       <td class="items-cell">${itemsSummary}</td>
       <td>${sel}</td>
       <td><div class="tbl-actions">
+        ${o.has_payment_proof?`<button class="tbl-btn print" title="View GCash Receipt" onclick="event.stopPropagation();openEmpProofModal(${o.id})" style="color:#1d4ed8;border-color:#93c5fd;"><i class="fas fa-receipt"></i></button>`:''}
         <button class="tbl-btn print" title="View Details" onclick="event.stopPropagation();openEmpOrdDetail(allOrders.find(x=>x.id===${o.id}))"><i class="fas fa-eye"></i></button>
         <button class="tbl-btn print" title="Print Receipt" onclick="printOrderReceipt(${o.id})"><i class="fas fa-print"></i></button>
       </div></td>
@@ -6349,6 +6386,7 @@ function openEmpOrdDetail(o){
         <div id="eod-items"></div>
         <div style="font-size:0.68rem;font-weight:900;color:#557570;text-transform:uppercase;letter-spacing:1px;margin:12px 0 8px;">Order Details</div>
         <div id="eod-meta"></div>
+        <div id="eod-proof-wrap" style="display:none;margin-top:10px;"></div>
         <div style="background:linear-gradient(135deg,rgba(13,122,106,0.08),rgba(13,122,106,0.04));border:1.5px solid rgba(13,122,106,0.15);border-radius:12px;padding:12px 14px;margin-top:12px;display:flex;justify-content:space-between;align-items:center;">
           <span style="font-size:0.78rem;font-weight:800;color:#0A2925;">Total Amount</span>
           <span style="font-family:'Playfair Display',serif;font-size:1.2rem;font-weight:900;color:var(--teal-dark);" id="eod-total">₱0.00</span>
@@ -6383,12 +6421,122 @@ function openEmpOrdDetail(o){
     </div>`).join('');
   }else{itemsEl.innerHTML='<div style="color:#557570;font-size:0.81rem;font-weight:600;">No items found.</div>';}
   const metaEl=document.getElementById('eod-meta');
-  const mRows=[['Phone',o.phone],['Address',o.address],['Process Type',o.process_type],['Email',o.email]];
+  const payStatusTxt=(o.payment_method==='gcash'||o.has_payment_proof)
+    ?(o.payment_verified||o.is_paid?'💙 GCash Verified':(o.payment_proof_status==='rejected'?'❌ Receipt Rejected':'🧾 Pending Verification'))
+    :(o.partial_amount_paid>0?`Partial ₱${Number(o.partial_amount_paid).toFixed(2)}`:'Cash on Pickup');
+  const mRows=[['Payment',payStatusTxt],['Ref No.',o.payment_ref],['Phone',o.phone],['Address',o.address],['Process Type',o.process_type],['Email',o.email]];
   metaEl.innerHTML=mRows.filter(([,v])=>v&&String(v).trim()).map(([l,v])=>`<div class="emp-ord-detail-row"><span class="emp-ord-detail-lbl">${l}</span><span class="emp-ord-detail-val">${escapeHTML(String(v))}</span></div>`).join('')||'<div style="color:#557570;font-size:0.8rem;font-weight:600;padding:4px 0;">No extra details on file.</div>';
+  const proofWrap=document.getElementById('eod-proof-wrap');
+  if(proofWrap){
+    if(o.has_payment_proof){
+      proofWrap.style.display='block';
+      proofWrap.innerHTML=`<button type="button" onclick="closeEmpOrdDetail();openEmpProofModal(${o.id})" style="width:100%;padding:10px 14px;border-radius:11px;border:1.5px solid #93c5fd;background:#eff6ff;color:#1d4ed8;font-family:'Nunito',sans-serif;font-weight:800;font-size:0.82rem;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;"><i class="fas fa-receipt"></i> View &amp; Verify GCash Receipt Screenshot</button>`;
+    }else{
+      proofWrap.style.display='none';
+      proofWrap.innerHTML='';
+    }
+  }
   document.getElementById('eod-print-btn').onclick=()=>{closeEmpOrdDetail();if(typeof printOrderReceipt==='function')printOrderReceipt(o.id);};
   ov.classList.add('open');
 }
 function closeEmpOrdDetail(){const ov=document.getElementById('emp-ord-detail-overlay');if(ov)ov.classList.remove('open');}
+
+let _empProofOrderId = null;
+async function openEmpProofModal(orderId){
+  _empProofOrderId = orderId;
+  let ov = document.getElementById('emp-proof-overlay');
+  if(!ov){
+    ov = document.createElement('div');
+    ov.id = 'emp-proof-overlay';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:none;align-items:center;justify-content:center;padding:16px;';
+    ov.innerHTML = `<div style="background:#fff;border-radius:20px;max-width:460px;width:100%;max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,0.3);overflow-x:hidden;">
+      <div style="background:linear-gradient(135deg,#1a6fe8,#1552c4);color:#fff;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;">
+        <div>
+          <div style="font-size:0.7rem;font-weight:800;opacity:0.85;text-transform:uppercase;letter-spacing:0.8px;">GCash Payment Verification</div>
+          <div id="eprm-title" style="font-size:1.05rem;font-weight:900;">Order #—</div>
+        </div>
+        <button onclick="closeEmpProofModal()" style="background:rgba(255,255,255,0.18);border:none;color:#fff;width:30px;height:30px;border-radius:8px;cursor:pointer;font-size:1rem;">✕</button>
+      </div>
+      <div style="padding:18px 20px;">
+        <div id="eprm-meta" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:10px 14px;font-size:0.8rem;margin-bottom:12px;"></div>
+        <div id="eprm-img-wrap" style="text-align:center;margin-bottom:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px;">
+          <div id="eprm-loading" style="padding:30px;color:#64748b;font-weight:700;"><i class="fas fa-spinner fa-spin"></i> Loading screenshot…</div>
+          <img id="eprm-img" src="" alt="GCash Receipt" style="display:none;max-width:100%;max-height:340px;border-radius:10px;margin:0 auto;cursor:zoom-in;" onclick="window.open(this.src,'_blank')">
+          <div id="eprm-empty" style="display:none;padding:24px;color:#94a3b8;font-weight:700;">No receipt screenshot uploaded.</div>
+        </div>
+        <div style="margin-bottom:10px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">GCash Reference No. (confirm from screenshot)</label>
+          <input type="text" id="eprm-ref" maxlength="80" placeholder="e.g. 422455955" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.85rem;font-weight:700;box-sizing:border-box;">
+        </div>
+        <div style="margin-bottom:12px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">Rejection Reason (only if rejecting)</label>
+          <input type="text" id="eprm-reason" maxlength="300" placeholder="e.g. Wrong amount or blurry screenshot" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.82rem;box-sizing:border-box;">
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="eprm-reject-btn" onclick="submitEmpVerifyPayment('reject')" style="flex:1;padding:11px;border-radius:11px;border:1.5px solid #fecaca;background:#fef2f2;color:#dc2626;font-weight:800;font-size:0.84rem;cursor:pointer;">❌ Reject</button>
+          <button type="button" id="eprm-verify-btn" onclick="submitEmpVerifyPayment('verify')" style="flex:1.4;padding:11px;border-radius:11px;border:none;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-weight:900;font-size:0.86rem;cursor:pointer;box-shadow:0 4px 12px rgba(22,163,74,0.3);">✅ Verify &amp; Mark Paid</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener('click',function(e){if(e.target===ov)closeEmpProofModal();});
+  }
+  ov.style.display='flex';
+  document.getElementById('eprm-loading').style.display='block';
+  document.getElementById('eprm-img').style.display='none';
+  document.getElementById('eprm-empty').style.display='none';
+  document.getElementById('eprm-reason').value='';
+  try{
+    const r = await empFetch(`/api/orders/${orderId}/payment_proof`);
+    const d = r ? await r.json() : null;
+    if(!d){ closeEmpProofModal(); return; }
+    document.getElementById('eprm-title').textContent = `Order #${d.code} — ${d.name}`;
+    const stBadge = d.payment_verified ? '<span style="color:#16a34a;font-weight:900;">✓ Verified Paid</span>' : (d.latest && d.latest.status==='rejected' ? '<span style="color:#dc2626;font-weight:900;">✕ Rejected</span>' : '<span style="color:#1d4ed8;font-weight:900;">⏳ Pending Verification</span>');
+    document.getElementById('eprm-meta').innerHTML = `
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Expected Amount</span><strong style="color:#1d4ed8;font-size:0.95rem;">₱${Number(d.total||0).toFixed(2)}</strong></div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Status</span>${stBadge}</div>
+      ${d.latest && d.latest.created_at ? `<div style="display:flex;justify-content:space-between;"><span>Uploaded</span><span>${escapeHTML(d.latest.created_at)}</span></div>` : ''}`;
+    document.getElementById('eprm-ref').value = (d.latest && d.latest.reference_no) || d.payment_ref || '';
+    document.getElementById('eprm-loading').style.display='none';
+    if(d.exists && d.latest && d.latest.screenshot){
+      const img = document.getElementById('eprm-img');
+      img.src = d.latest.screenshot;
+      img.style.display='block';
+    }else{
+      document.getElementById('eprm-empty').style.display='block';
+    }
+  }catch(e){
+    document.getElementById('eprm-loading').style.display='none';
+    document.getElementById('eprm-empty').style.display='block';
+  }
+}
+function closeEmpProofModal(){const ov=document.getElementById('emp-proof-overlay');if(ov)ov.style.display='none';}
+async function submitEmpVerifyPayment(action){
+  if(!_empProofOrderId) return;
+  const ref = (document.getElementById('eprm-ref')?.value || '').trim();
+  const reason = (document.getElementById('eprm-reason')?.value || '').trim();
+  const vBtn = document.getElementById('eprm-verify-btn');
+  const rBtn = document.getElementById('eprm-reject-btn');
+  if(vBtn) vBtn.disabled = true;
+  if(rBtn) rBtn.disabled = true;
+  try{
+    const r = await empFetch(`/api/orders/${_empProofOrderId}/verify_payment`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action, reference_no:ref, reason})
+    });
+    if(r && r.ok){
+      showToast(action==='verify'?'✅ GCash payment verified!':'❌ GCash receipt rejected', action==='verify'?'success':'error');
+      closeEmpProofModal();
+      fetchOrders();
+    }else{
+      const err = r ? await r.json().catch(()=>({})) : {};
+      showToast(err.error || 'Action failed','error');
+    }
+  }catch(e){ showToast('Network error','error'); }
+  if(vBtn) vBtn.disabled = false;
+  if(rBtn) rBtn.disabled = false;
+}
 
 /* ══════════════════════════════════════════════════════════
    EMPLOYEE ADVANCED FEATURES
@@ -9082,30 +9230,103 @@ function playGrantedSound() {
         <div id="gcash-payment-block" style="display:none; margin:0 0 10px; border-radius:16px; overflow:hidden; box-shadow:0 4px 18px rgba(37,99,235,0.15); border:2px solid #2563eb; transition:all 0.3s;">
             <div style="background:linear-gradient(135deg,#1a6fe8,#1552c4); padding:12px 16px; display:flex; align-items:center; gap:10px;">
                 <div style="background:#fff; border-radius:50%; width:32px; height:32px; display:flex; align-items:center; justify-content:center; font-size:1.05rem; flex-shrink:0;">💙</div>
-                <span style="color:#fff; font-weight:900; font-size:1rem; letter-spacing:0.5px;">GCash</span>
-                <span style="margin-left:auto; background:rgba(255,255,255,0.2); color:#fff; font-size:0.65rem; font-weight:800; padding:3px 9px; border-radius:20px;">E-Wallet</span>
+                <span style="color:#fff; font-weight:900; font-size:1rem; letter-spacing:0.5px;">GCash Online Payment</span>
+                <span style="margin-left:auto; background:rgba(255,255,255,0.2); color:#fff; font-size:0.65rem; font-weight:800; padding:3px 9px; border-radius:20px;">Receipt Required</span>
             </div>
             <div style="background:#fff; padding:0;">
-                <div style="display:flex; justify-content:space-between; align-items:center; padding:12px 18px; border-bottom:1px solid #f0f0f0;">
-                    <span style="font-size:0.85rem; color:#888; font-weight:600;">Merchant</span>
-                    <span style="font-size:0.85rem; color:#222; font-weight:800;">9599 Tea &amp; Coffee</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:11px 18px; border-bottom:1px solid #f0f0f0;">
+                    <span style="font-size:0.84rem; color:#888; font-weight:600;">Merchant</span>
+                    <span style="font-size:0.84rem; color:#222; font-weight:800;">9599 Tea &amp; Coffee</span>
                 </div>
-                <div style="display:flex; justify-content:space-between; align-items:center; padding:12px 18px; border-bottom:1px solid #f0f0f0;">
-                    <span style="font-size:0.85rem; color:#888; font-weight:600;">Amount Due</span>
-                    <span id="gcash-amount-display" style="font-size:1rem; color:#2563eb; font-weight:900;">₱0.00</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:11px 18px; border-bottom:1px solid #f0f0f0;">
+                    <span style="font-size:0.84rem; color:#888; font-weight:600;">Amount Due</span>
+                    <span id="gcash-amount-display" style="font-size:1.05rem; color:#2563eb; font-weight:900;">₱0.00</span>
                 </div>
-                <div style="display:flex; justify-content:space-between; align-items:center; padding:12px 18px;">
-                    <span style="font-size:0.85rem; color:#888; font-weight:600;">Send to</span>
-                    <span style="font-size:1rem; color:#222; font-weight:900; letter-spacing:1px;">0926 419 5603</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:11px 18px; gap:8px;">
+                    <span style="font-size:0.84rem; color:#888; font-weight:600;">Send to GCash</span>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="font-size:1rem; color:#222; font-weight:900; letter-spacing:1px;">0926 419 5603</span>
+                        <button type="button" onclick="copyGCashNumber(this)" style="padding:4px 9px; border-radius:8px; border:1px solid #bfdbfe; background:#eff6ff; color:#1d4ed8; font-size:0.7rem; font-weight:800; cursor:pointer;">Copy</button>
+                    </div>
                 </div>
             </div>
-            <div style="background:#eff6ff; padding:10px 18px; border-top:1px solid #dbeafe;">
-                <p style="margin:0 0 10px; font-size:0.74rem; color:#2563eb; font-weight:700; text-align:center; line-height:1.5;">
-                    📋 Include your <strong>full name</strong> as the GCash note.<br>Send the <strong>exact amount</strong> shown above.
+            <div style="background:#eff6ff; padding:12px 16px; border-top:1px solid #dbeafe;">
+                <p style="margin:0 0 10px; font-size:0.74rem; color:#1e40af; font-weight:700; text-align:center; line-height:1.5;">
+                    1️⃣ Send the <strong>exact amount</strong> via GCash QR or Express Send.<br>
+                    2️⃣ Screenshot your <strong>GCash receipt</strong> and upload it below to verify.
                 </p>
-                <button id="gcash-pay-btn" onclick="showGCashQRFromBlock()" style="width:100%; padding:11px 14px; border-radius:12px; border:none; background:linear-gradient(135deg,#1a6fe8,#1552c4); color:#fff; font-weight:900; font-size:0.9rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 4px 12px rgba(37,99,235,0.35); transition:all 0.2s; letter-spacing:0.3px;">
-                    💙 Pay with GCash
+                <button type="button" id="gcash-pay-btn" onclick="showGCashQRFromBlock()" style="width:100%; padding:11px 14px; border-radius:12px; border:none; background:linear-gradient(135deg,#1a6fe8,#1552c4); color:#fff; font-weight:900; font-size:0.88rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px; box-shadow:0 4px 12px rgba(37,99,235,0.35); transition:all 0.2s; letter-spacing:0.3px; margin-bottom:12px;">
+                    <i class="fas fa-qrcode"></i> View GCash QR Code
                 </button>
+
+                <!-- Receipt Screenshot Verification Box -->
+                <div id="gcash-verify-box" style="background:#fff; border:1.5px solid #93c5fd; border-radius:14px; padding:13px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+                        <div style="font-size:0.8rem; font-weight:900; color:#1e3a8a; display:flex; align-items:center; gap:6px;">
+                            <span>🧾</span> Upload Receipt Screenshot <span style="color:#dc2626;">*</span>
+                        </div>
+                        <button type="button" onclick="toggleGCashExample()" style="background:none; border:none; color:#2563eb; font-size:0.72rem; font-weight:800; cursor:pointer; text-decoration:underline; padding:0;">
+                            See Example
+                        </button>
+                    </div>
+
+                    <!-- Mini Example GCash Receipt Guide -->
+                    <div id="gcash-example-card" style="display:none; background:#f8fafc; border:1.5px dashed #93c5fd; border-radius:12px; padding:10px 12px; margin-bottom:10px;">
+                        <div style="font-size:0.7rem; font-weight:800; color:#1e40af; margin-bottom:6px;">Example GCash Receipt (must clearly show):</div>
+                        <div style="background:#fff; border:1px solid #dbeafe; border-radius:10px; padding:9px 11px; font-size:0.72rem; color:#334155;">
+                            <div style="display:flex; justify-content:space-between; font-weight:900; color:#1a6fe8; margin-bottom:3px;">
+                                <span>9599 Tea &amp; Coffee</span><span>✓ Paid via GCash</span>
+                            </div>
+                            <div style="display:flex; justify-content:space-between; font-weight:800; border-top:1px solid #f1f5f9; padding-top:4px; margin-top:4px;">
+                                <span>Total</span><span>₱XX.XX</span>
+                            </div>
+                            <div style="background:#dcfce7; color:#166534; font-weight:800; text-align:center; border-radius:6px; padding:3px 6px; margin:6px 0; font-size:0.68rem;">
+                                Payment confirmed!
+                            </div>
+                            <div style="display:flex; justify-content:space-between; font-size:0.68rem; color:#64748b;">
+                                <span>Date &amp; Time</span><span>Reference No. <b style="color:#0f172a;">422455955</b></span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Reference No. (optional helper) -->
+                    <div style="margin-bottom:10px;">
+                        <label for="gcash-ref-input" style="display:block; font-size:0.7rem; font-weight:800; color:#475569; margin-bottom:4px;">
+                            GCash Reference No. <span style="font-weight:600; color:#94a3b8;">(optional — speeds up verification)</span>
+                        </label>
+                        <input type="text" id="gcash-ref-input" maxlength="40" placeholder="e.g. 422455955"
+                               style="width:100%; padding:9px 11px; border:1.5px solid #cbd5e1; border-radius:10px; font-size:0.84rem; font-weight:700; color:#0f172a; background:#f8fafc; outline:none; box-sizing:border-box;">
+                    </div>
+
+                    <!-- File Upload Dropzone -->
+                    <input type="file" id="gcash-receipt-file" accept="image/*" style="display:none;" onchange="handleGCashReceiptSelect(this.files && this.files[0])">
+                    <div id="gcash-receipt-dropzone"
+                         onclick="document.getElementById('gcash-receipt-file').click()"
+                         ondragover="event.preventDefault(); this.style.borderColor='#2563eb'; this.style.background='#eff6ff';"
+                         ondragleave="this.style.borderColor='#93c5fd'; this.style.background='#f8fafc';"
+                         ondrop="event.preventDefault(); this.style.borderColor='#93c5fd'; this.style.background='#f8fafc'; handleGCashReceiptSelect(event.dataTransfer.files && event.dataTransfer.files[0]);"
+                         style="border:2px dashed #93c5fd; border-radius:12px; padding:16px 12px; text-align:center; cursor:pointer; background:#f8fafc; transition:all 0.2s;">
+                        <div style="font-size:1.5rem; margin-bottom:4px;">📸</div>
+                        <div style="font-size:0.8rem; font-weight:800; color:#1d4ed8;">Tap to upload GCash receipt screenshot</div>
+                        <div style="font-size:0.68rem; font-weight:600; color:#64748b; margin-top:2px;">PNG, JPG, or WEBP screenshot from your GCash app</div>
+                    </div>
+
+                    <!-- Preview -->
+                    <div id="gcash-receipt-preview-wrap" style="display:none; margin-top:8px; border:1.5px solid #86efac; background:#f0fdf4; border-radius:12px; padding:10px;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                            <span id="gcash-receipt-status-badge" style="font-size:0.74rem; font-weight:900; color:#166534;">✓ Receipt screenshot attached</span>
+                            <div style="display:flex; gap:6px;">
+                                <button type="button" onclick="document.getElementById('gcash-receipt-file').click()" style="padding:4px 9px; border-radius:8px; border:1px solid #93c5fd; background:#fff; color:#1d4ed8; font-size:0.7rem; font-weight:800; cursor:pointer;">Change</button>
+                                <button type="button" onclick="clearGCashReceipt()" style="padding:4px 9px; border-radius:8px; border:1px solid #fecaca; background:#fff; color:#dc2626; font-size:0.7rem; font-weight:800; cursor:pointer;">Remove</button>
+                            </div>
+                        </div>
+                        <img id="gcash-receipt-preview-img" src="" alt="GCash receipt preview" style="width:100%; max-height:210px; object-fit:contain; border-radius:8px; border:1px solid #bbf7d0; background:#fff; display:block;">
+                    </div>
+
+                    <div id="gcash-receipt-req-msg" style="margin-top:8px; font-size:0.72rem; font-weight:700; color:#b45309; text-align:center;">
+                        📎 Please attach your GCash receipt screenshot to place your order.
+                    </div>
+                </div>
             </div>
         </div>
         <!-- ── End GCash Block ── -->
@@ -9268,6 +9489,7 @@ function playGrantedSound() {
         </div>
         <!-- ── End Partial Payment Block ── -->
 
+        <div id="checkout-gate-hint" style="font-size:0.73rem; font-weight:700; color:#64748b; text-align:center; margin:4px 0 8px;">Verify your phone number above to place your order.</div>
         <button class="pickup-confirm-btn" id="pickup-confirm-btn" onclick="submitOrder()" disabled style="opacity:0.45; cursor:not-allowed;">
             <i class="fas fa-plane"></i> Confirm &amp; Place Order
         </button>
@@ -9442,12 +9664,13 @@ function playGrantedSound() {
         </div>
       </div>
       <p style="margin:10px 0 0;font-size:0.74rem;color:#2563eb;font-weight:700;line-height:1.5;">
-        📋 Include your <strong>full name</strong> as the GCash note.<br>Send the <strong>exact amount</strong> shown above.
+        📋 Send the <strong>exact amount</strong> shown above.<br>Take a screenshot of your GCash receipt after paying.
       </p>
     </div>
-    <!-- Footer close button -->
-    <div style="padding:0 28px 22px;">
-      <button onclick="closeGCashQR()" style="width:100%;padding:11px;border-radius:10px;border:1.5px solid #cbd5e1;background:#fff;color:#475569;font-weight:700;font-size:0.88rem;cursor:pointer;">Close</button>
+    <!-- Footer buttons -->
+    <div style="padding:0 28px 22px;display:flex;flex-direction:column;gap:8px;">
+      <button type="button" onclick="doneScanningGCashQR()" style="width:100%;padding:12px;border-radius:11px;border:none;background:linear-gradient(135deg,#1a6fe8,#1552c4);color:#fff;font-weight:800;font-size:0.88rem;cursor:pointer;box-shadow:0 4px 12px rgba(37,99,235,0.3);">✓ I've Paid — Upload Receipt Screenshot</button>
+      <button type="button" onclick="closeGCashQR()" style="width:100%;padding:10px;border-radius:10px;border:1.5px solid #cbd5e1;background:#fff;color:#475569;font-weight:700;font-size:0.84rem;cursor:pointer;">Close</button>
     </div>
   </div>
 </div>
@@ -9514,8 +9737,23 @@ function playGrantedSound() {
         <div style="display:flex; justify-content:space-between; padding:10px 16px;"><span style="font-size:0.83rem; color:#888; font-weight:600;">Send to</span><span style="font-size:0.98rem; color:#222; font-weight:900; letter-spacing:1px;">0926 419 5603</span></div>
       </div>
       <div style="background:#eff6ff; padding:10px 16px; border-top:1px solid #dbeafe;">
-        <p style="margin:0 0 8px; font-size:0.72rem; color:#2563eb; font-weight:700; text-align:center; line-height:1.5;">📋 Include your <strong>full name</strong> as the GCash note.</p>
-        <button onclick="openGCashApp('gcash')" style="width:100%; padding:10px; border-radius:11px; border:none; background:linear-gradient(135deg,#1a6fe8,#1552c4); color:#fff; font-weight:900; font-size:0.88rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:7px; box-shadow:0 3px 10px rgba(37,99,235,0.3);">💙 Open GCash to Send Payment</button>
+        <p style="margin:0 0 8px; font-size:0.72rem; color:#2563eb; font-weight:700; text-align:center; line-height:1.5;">📋 Send the exact amount and upload your GCash receipt screenshot below.</p>
+        <button type="button" onclick="openGCashApp('gcash')" style="width:100%; padding:10px; border-radius:11px; border:none; background:linear-gradient(135deg,#1a6fe8,#1552c4); color:#fff; font-weight:900; font-size:0.88rem; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:7px; box-shadow:0 3px 10px rgba(37,99,235,0.3); margin-bottom:10px;">💙 View GCash QR Code</button>
+        <div style="background:#fff; border:1.5px solid #93c5fd; border-radius:12px; padding:10px;">
+          <input type="text" id="upay-gcash-ref-input" maxlength="40" placeholder="GCash Reference No. (optional, e.g. 422455955)"
+                 style="width:100%; padding:8px 10px; border:1.5px solid #cbd5e1; border-radius:9px; font-size:0.8rem; font-weight:700; color:#0f172a; background:#f8fafc; outline:none; box-sizing:border-box; margin-bottom:8px;">
+          <input type="file" id="upay-gcash-receipt-file" accept="image/*" style="display:none;" onchange="handleUPayReceiptSelect(this.files && this.files[0])">
+          <button type="button" onclick="document.getElementById('upay-gcash-receipt-file').click()" style="width:100%; padding:9px; border-radius:9px; border:1.5px dashed #2563eb; background:#f8fafc; color:#1d4ed8; font-weight:800; font-size:0.78rem; cursor:pointer;">
+            📸 Upload GCash Receipt Screenshot *
+          </button>
+          <div id="upay-gcash-preview-wrap" style="display:none; margin-top:8px; text-align:center;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+              <span style="font-size:0.72rem; font-weight:800; color:#166534;">✓ Receipt attached</span>
+              <button type="button" onclick="clearUPayReceipt()" style="background:none; border:none; color:#dc2626; font-size:0.7rem; font-weight:800; cursor:pointer;">Remove</button>
+            </div>
+            <img id="upay-gcash-preview-img" src="" alt="Receipt preview" style="max-height:140px; width:100%; object-fit:contain; border-radius:8px; border:1px solid #bbf7d0;">
+          </div>
+        </div>
       </div>
     </div>
 
@@ -9623,7 +9861,20 @@ function playGrantedSound() {
         <div id="mo-code" style="font-family:'Playfair Display',serif; font-size:2rem; font-weight:900; color:var(--gold); margin-bottom:14px; border:2px dashed var(--gold); padding:12px 16px; border-radius:12px; background:var(--gold-light); letter-spacing:4px;"></div>
 
         <!-- Status badge -->
-        <div id="mo-status-badge" style="display:inline-block; padding:5px 16px; border-radius:20px; font-size:0.78rem; font-weight:800; letter-spacing:0.5px; margin-bottom:14px;"></div>
+        <div id="mo-status-badge" style="display:inline-block; padding:5px 16px; border-radius:20px; font-size:0.78rem; font-weight:800; letter-spacing:0.5px; margin-bottom:10px;"></div>
+        <div id="mo-payment-badge" style="display:none; margin-bottom:12px;"></div>
+        <div id="mo-reupload-box" style="display:none; background:#eff6ff; border:1.5px solid #93c5fd; border-radius:12px; padding:12px; margin-bottom:14px; text-align:left;">
+            <div style="font-size:0.78rem; font-weight:900; color:#1e3a8a; margin-bottom:6px;">🧾 Submit / Re-upload GCash Receipt</div>
+            <div id="mo-reupload-reason" style="display:none; font-size:0.74rem; font-weight:700; color:#dc2626; margin-bottom:8px;"></div>
+            <input type="text" id="mo-reupload-ref" maxlength="40" placeholder="GCash Reference No. (optional)"
+                   style="width:100%; padding:8px 10px; border:1.5px solid #cbd5e1; border-radius:9px; font-size:0.8rem; font-weight:700; margin-bottom:8px; box-sizing:border-box;">
+            <input type="file" id="mo-reupload-file" accept="image/*" style="display:none;" onchange="handleReuploadSelect(this.files && this.files[0])">
+            <div style="display:flex; gap:8px;">
+                <button type="button" onclick="document.getElementById('mo-reupload-file').click()" style="flex:1; padding:9px; border-radius:9px; border:1.5px dashed #2563eb; background:#fff; color:#1d4ed8; font-weight:800; font-size:0.76rem; cursor:pointer;">📸 Choose Screenshot</button>
+                <button type="button" id="mo-reupload-send-btn" onclick="submitReuploadProof()" style="display:none; padding:9px 14px; border-radius:9px; border:none; background:#2563eb; color:#fff; font-weight:800; font-size:0.76rem; cursor:pointer;">Send Receipt</button>
+            </div>
+            <img id="mo-reupload-preview" src="" alt="Preview" style="display:none; width:100%; max-height:150px; object-fit:contain; border-radius:8px; margin-top:8px; background:#fff; border:1px solid #bfdbfe;">
+        </div>
 
         <!-- Loading -->
         <div id="mo-loading" style="padding:20px 0; color:var(--text-light); font-weight:600; font-size:0.85rem;"><i class="fas fa-spinner fa-spin"></i> Loading order details…</div>
@@ -10195,15 +10446,218 @@ function playGrantedSound() {
     let paymentMethod  = 'cash'; // default payment method
     let partialWallet  = 'gcash'; // e-wallet used for partial payment
     let partialAmount  = 0;       // amount sent online in partial mode
+    let _gcashReceiptDataUrl = ''; // compressed base64 data URL of customer GCash receipt
+    let _upayReceiptDataUrl  = ''; // compressed base64 data URL for update-order payment
+    let _reuploadReceiptDataUrl = ''; // compressed base64 data URL for re-upload
+    let _reuploadOrderCode   = '';
 
-    /** Central gate: enables the Confirm & Place Order button only when OTP is verified. */
+    /** Compress an uploaded image File into a JPEG/PNG data URL (max 1200px, ~150-300KB). */
+    function _compressImageFile(file) {
+        return new Promise((resolve, reject) => {
+            if (!file || !file.type || !file.type.startsWith('image/')) {
+                reject(new Error('Please select a valid image file (PNG, JPG, or WEBP).'));
+                return;
+            }
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error('Could not read the selected image.'));
+            reader.onload = () => {
+                const img = new Image();
+                img.onerror = () => reject(new Error('Invalid image file.'));
+                img.onload = () => {
+                    const maxDim = 1200;
+                    let w = img.width || 800;
+                    let h = img.height || 800;
+                    if (w > maxDim || h > maxDim) {
+                        if (w >= h) { h = Math.round(h * (maxDim / w)); w = maxDim; }
+                        else { w = Math.round(w * (maxDim / h)); h = maxDim; }
+                    }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = w;
+                    canvas.height = h;
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, w, h);
+                    ctx.drawImage(img, 0, 0, w, h);
+                    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+                    resolve(dataUrl);
+                };
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+        });
+    }
+
+    function copyGCashNumber(btn) {
+        const num = '09264195603';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(num).then(() => {
+                if (btn) { const old = btn.textContent; btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = old, 1600); }
+                showToast('GCash number 09264195603 copied!', 'success');
+            }).catch(() => showToast('Send to: 0926 419 5603', 'info'));
+        } else {
+            showToast('Send to: 0926 419 5603', 'info');
+        }
+    }
+
+    function toggleGCashExample() {
+        const card = document.getElementById('gcash-example-card');
+        if (!card) return;
+        card.style.display = (card.style.display === 'none' || !card.style.display) ? 'block' : 'none';
+    }
+
+    async function handleGCashReceiptSelect(file) {
+        if (!file) return;
+        const msgEl = document.getElementById('gcash-receipt-req-msg');
+        try {
+            if (msgEl) { msgEl.style.color = '#1d4ed8'; msgEl.textContent = '⏳ Processing screenshot…'; }
+            const dataUrl = await _compressImageFile(file);
+            _gcashReceiptDataUrl = dataUrl;
+            const drop = document.getElementById('gcash-receipt-dropzone');
+            const wrap = document.getElementById('gcash-receipt-preview-wrap');
+            const img  = document.getElementById('gcash-receipt-preview-img');
+            if (img)  img.src = dataUrl;
+            if (drop) drop.style.display = 'none';
+            if (wrap) wrap.style.display = 'block';
+            if (msgEl) { msgEl.style.color = '#16a34a'; msgEl.textContent = '✅ Receipt screenshot ready for staff verification.'; }
+            _updateConfirmBtnState();
+        } catch (err) {
+            _gcashReceiptDataUrl = '';
+            if (msgEl) { msgEl.style.color = '#dc2626'; msgEl.textContent = '⚠️ ' + (err.message || 'Invalid image file.'); }
+            showToast(err.message || 'Invalid image file', 'error');
+            _updateConfirmBtnState();
+        }
+    }
+
+    function clearGCashReceipt() {
+        _gcashReceiptDataUrl = '';
+        const inp  = document.getElementById('gcash-receipt-file');
+        const drop = document.getElementById('gcash-receipt-dropzone');
+        const wrap = document.getElementById('gcash-receipt-preview-wrap');
+        const img  = document.getElementById('gcash-receipt-preview-img');
+        const msgEl = document.getElementById('gcash-receipt-req-msg');
+        if (inp)  inp.value = '';
+        if (img)  img.src = '';
+        if (wrap) wrap.style.display = 'none';
+        if (drop) drop.style.display = 'block';
+        if (msgEl) { msgEl.style.color = '#b45309'; msgEl.textContent = '📎 Please attach your GCash receipt screenshot to place your order.'; }
+        _updateConfirmBtnState();
+    }
+
+    function _resetGCashReceipt() {
+        clearGCashReceipt();
+        const ref = document.getElementById('gcash-ref-input');
+        if (ref) ref.value = '';
+        const ex = document.getElementById('gcash-example-card');
+        if (ex) ex.style.display = 'none';
+    }
+
+    function doneScanningGCashQR() {
+        closeGCashQR();
+        const box = document.getElementById('gcash-verify-box');
+        if (box) {
+            box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            box.style.boxShadow = '0 0 0 3px rgba(37,99,235,0.28)';
+            setTimeout(() => { box.style.boxShadow = ''; }, 1400);
+        }
+        if (!_gcashReceiptDataUrl) {
+            const inp = document.getElementById('gcash-receipt-file');
+            if (inp) inp.click();
+        }
+    }
+
+    async function handleUPayReceiptSelect(file) {
+        if (!file) return;
+        try {
+            const dataUrl = await _compressImageFile(file);
+            _upayReceiptDataUrl = dataUrl;
+            const wrap = document.getElementById('upay-gcash-preview-wrap');
+            const img  = document.getElementById('upay-gcash-preview-img');
+            if (img)  img.src = dataUrl;
+            if (wrap) wrap.style.display = 'block';
+        } catch (err) {
+            _upayReceiptDataUrl = '';
+            showToast(err.message || 'Invalid image file', 'error');
+        }
+    }
+
+    function clearUPayReceipt() {
+        _upayReceiptDataUrl = '';
+        const inp  = document.getElementById('upay-gcash-receipt-file');
+        const wrap = document.getElementById('upay-gcash-preview-wrap');
+        const img  = document.getElementById('upay-gcash-preview-img');
+        if (inp)  inp.value = '';
+        if (img)  img.src = '';
+        if (wrap) wrap.style.display = 'none';
+    }
+
+    async function handleReuploadSelect(file) {
+        if (!file) return;
+        try {
+            const dataUrl = await _compressImageFile(file);
+            _reuploadReceiptDataUrl = dataUrl;
+            const prev = document.getElementById('mo-reupload-preview');
+            const btn  = document.getElementById('mo-reupload-send-btn');
+            if (prev) { prev.src = dataUrl; prev.style.display = 'block'; }
+            if (btn)  btn.style.display = 'inline-block';
+        } catch (err) {
+            _reuploadReceiptDataUrl = '';
+            showToast(err.message || 'Invalid image file', 'error');
+        }
+    }
+
+    async function submitReuploadProof() {
+        if (!_reuploadOrderCode || !_reuploadReceiptDataUrl) return;
+        const btn = document.getElementById('mo-reupload-send-btn');
+        const ref = (document.getElementById('mo-reupload-ref')?.value || '').trim();
+        if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+        try {
+            const res = await fetch('/api/customer/upload_payment_proof', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    code: _reuploadOrderCode,
+                    reference_no: ref,
+                    receipt_screenshot: _reuploadReceiptDataUrl,
+                })
+            });
+            const data = await res.json();
+            if (res.ok) {
+                showToast('✅ GCash receipt submitted for verification!', 'success');
+                _reuploadReceiptDataUrl = '';
+                openMyOrderModal(_reuploadOrderCode);
+            } else {
+                showToast(data.error || 'Could not upload receipt.', 'error');
+                if (btn) { btn.disabled = false; btn.textContent = 'Send Receipt'; }
+            }
+        } catch (e) {
+            showToast('Network error. Please try again.', 'error');
+            if (btn) { btn.disabled = false; btn.textContent = 'Send Receipt'; }
+        }
+    }
+
+    /** Central gate: enables Confirm & Place Order only when OTP is verified AND (for GCash) receipt screenshot is uploaded. */
     function _updateConfirmBtnState() {
         const confirmBtn = document.getElementById('pickup-confirm-btn');
+        const hintEl     = document.getElementById('checkout-gate-hint');
         if (!confirmBtn) return;
-        const ready = _otpVerified;
-        confirmBtn.disabled   = !ready;
+        const needsReceipt = (paymentMethod === 'gcash' || paymentMethod === 'partial');
+        const hasReceipt   = Boolean(_gcashReceiptDataUrl);
+        const ready        = _otpVerified && (!needsReceipt || hasReceipt);
+        confirmBtn.disabled      = !ready;
         confirmBtn.style.opacity = ready ? '1' : '0.45';
         confirmBtn.style.cursor  = ready ? 'pointer' : 'not-allowed';
+        if (hintEl) {
+            if (!_otpVerified) {
+                hintEl.style.color = '#64748b';
+                hintEl.textContent = 'Verify your phone number above to place your order.';
+            } else if (needsReceipt && !hasReceipt) {
+                hintEl.style.color = '#b45309';
+                hintEl.textContent = '📎 Upload your GCash receipt screenshot above to place your order.';
+            } else {
+                hintEl.style.color = '#16a34a';
+                hintEl.textContent = needsReceipt ? '✓ Phone & GCash receipt attached — ready to place order!' : '✓ Phone verified — ready to place order!';
+            }
+        }
     }
 
     /** Open the appropriate payment app (GCash, Maya, PayPal) with amount pre-filled. */
@@ -10937,6 +11391,41 @@ function playGrantedSound() {
             badge.style.color = sc.color;
             badge.style.border = '1.5px solid ' + sc.color + '44';
 
+            // Payment badge & GCash receipt status
+            const payBadgeEl = document.getElementById('mo-payment-badge');
+            const reupBox    = document.getElementById('mo-reupload-box');
+            const reupReason = document.getElementById('mo-reupload-reason');
+            const reupPrev   = document.getElementById('mo-reupload-preview');
+            const reupSend   = document.getElementById('mo-reupload-send-btn');
+            if (reupBox) reupBox.style.display = 'none';
+            if (reupPrev) reupPrev.style.display = 'none';
+            if (reupSend) reupSend.style.display = 'none';
+            _reuploadOrderCode = code;
+            _reuploadReceiptDataUrl = '';
+            if (payBadgeEl) {
+                const pm = (data.payment_method || 'cash').toLowerCase();
+                if (pm === 'gcash' || data.has_payment_proof) {
+                    payBadgeEl.style.display = 'block';
+                    if (data.payment_verified || data.is_paid) {
+                        payBadgeEl.innerHTML = `<span style="display:inline-block;padding:4px 12px;border-radius:20px;font-size:0.74rem;font-weight:800;background:#dcfce7;color:#166534;">💙 GCash Payment Verified</span>`;
+                    } else if (data.payment_proof_status === 'rejected') {
+                        payBadgeEl.innerHTML = `<span style="display:inline-block;padding:4px 12px;border-radius:20px;font-size:0.74rem;font-weight:800;background:#fee2e2;color:#991b1b;">❌ GCash Receipt Rejected</span>`;
+                        if (reupBox && data.status !== 'Cancelled' && data.status !== 'Completed') {
+                            reupBox.style.display = 'block';
+                            if (reupReason) {
+                                reupReason.style.display = data.payment_rejected_reason ? 'block' : 'none';
+                                reupReason.textContent = data.payment_rejected_reason ? ('Reason: ' + data.payment_rejected_reason) : '';
+                            }
+                        }
+                    } else {
+                        payBadgeEl.innerHTML = `<span style="display:inline-block;padding:4px 12px;border-radius:20px;font-size:0.74rem;font-weight:800;background:#dbeafe;color:#1e40af;">🧾 GCash Receipt — Pending Staff Verification</span>`;
+                    }
+                } else {
+                    payBadgeEl.style.display = 'block';
+                    payBadgeEl.innerHTML = `<span style="display:inline-block;padding:4px 12px;border-radius:20px;font-size:0.74rem;font-weight:800;background:#f5f5f4;color:#57534e;">💵 Cash on Pickup</span>`;
+                }
+            }
+
             // Info row
             document.getElementById('mo-info').innerHTML =
                 `<div style="margin-bottom:4px;"><b>Name:</b> ${escapeHTML(data.name)}</div>` +
@@ -11034,8 +11523,12 @@ function playGrantedSound() {
             });
         });
         otpInitModal();   // pre-fill phone & restore verified state if already done
-        // Update all payment amount displays with the current cart total
-        const total = cart.reduce((s,i)=>s+i.price, 0);
+        // Update all payment amount displays with the current (promo-adjusted) cart total
+        const rawTotal = cart.reduce((s,i)=>s+i.price, 0);
+        const _p = window._appliedPromoCode;
+        const total = _p && _p.discount_type
+            ? (_p.discount_type === 'percent' ? Math.max(0, rawTotal * (1 - _p.discount_value / 100)) : Math.max(0, rawTotal - _p.discount_value))
+            : rawTotal;
         const fmt = '₱' + total.toFixed(2);
         const gcashEl   = document.getElementById('gcash-amount-display');
         const mayaEl    = document.getElementById('maya-amount-display');
@@ -11047,10 +11540,11 @@ function playGrantedSound() {
         if (paypalEl)  paypalEl.textContent  = fmt;
         if (cashEl)    cashEl.textContent    = fmt;
         if (partialEl) partialEl.textContent = fmt;
-        // Reset partial block
+        // Reset partial & GCash receipt blocks
         _resetPartialBlock();
+        _resetGCashReceipt();
         setPartialWallet('gcash');   // default e-wallet inside partial
-        // Default to cash; customer can switch to GCash to get a QR
+        // Default to cash; customer can switch to GCash to pay online + upload receipt
         setPaymentMethod('cash');
     }
 
@@ -11202,6 +11696,9 @@ function playGrantedSound() {
         document.getElementById('upay-partial-err').style.display = 'none';
         _uPayMethod       = 'gcash';
         uPayPartialWallet = 'gcash';
+        clearUPayReceipt();
+        const uRef = document.getElementById('upay-gcash-ref-input');
+        if (uRef) uRef.value = '';
         setUPayMethod('gcash');
         const ov = document.getElementById('update-pay-modal');
         const sh = document.getElementById('update-pay-sheet');
@@ -11299,11 +11796,21 @@ function playGrantedSound() {
             }
         }
 
+        // Require GCash receipt screenshot when paying online for added items
+        if (_uPayMethod === 'gcash' && !_upayReceiptDataUrl) {
+            showToast('Please upload your GCash receipt screenshot to verify online payment.', 'error');
+            btn.disabled = false;
+            btn.innerHTML = '<i class="fas fa-check-circle"></i> Confirm &amp; Update Order';
+            return;
+        }
+
         const payload = {
             code: updateModeCode,
             payment_method: _uPayMethod,
             partial_wallet: _uPayMethod === 'partial' ? uPayPartialWallet : '',
             partial_amount: partialAmt,
+            payment_ref: (_uPayMethod === 'gcash') ? ((document.getElementById('upay-gcash-ref-input')?.value || '').trim()) : '',
+            receipt_screenshot: (_uPayMethod === 'gcash') ? _upayReceiptDataUrl : '',
             items: cart.map(i => ({
                 foundation: i.name,
                 size:       i.size   || '16 oz',
@@ -11655,6 +12162,14 @@ function playGrantedSound() {
         if(updateModeCode) { submitOrderUpdate(); return; }  // safety guard
         if(cart.length === 0) return;
 
+        // ── GCash / Online payment receipt validation ─────────────────────────
+        if ((paymentMethod === 'gcash' || paymentMethod === 'partial') && !_gcashReceiptDataUrl) {
+            showToast('Please upload a screenshot of your GCash receipt to verify your online payment.', 'error');
+            openPickupModal();
+            setPaymentMethod(paymentMethod);
+            return;
+        }
+
         // Close pickup modal while processing
         closePickupModal();
 
@@ -11722,6 +12237,8 @@ function playGrantedSound() {
             customer_lng: document.getElementById('customer-lng').value || null,
             address:      _capturedGeoAddress || document.getElementById('customer-address').value || '',
             payment_method:   paymentMethod,
+            payment_ref:      (paymentMethod === 'gcash' || paymentMethod === 'partial') ? ((document.getElementById('gcash-ref-input')?.value || '').trim()) : '',
+            receipt_screenshot: (paymentMethod === 'gcash' || paymentMethod === 'partial') ? _gcashReceiptDataUrl : '',
             partial_amount:   paymentMethod === 'partial' ? partialAmount  : 0,
             partial_wallet:   paymentMethod === 'partial' ? partialWallet  : '',
             items: cart.map(i => ({
@@ -11761,6 +12278,14 @@ function playGrantedSound() {
                     <div style="margin-bottom:8px;"><b>Pick-up:</b> ${escapeHTML(pickup)}</div>
                     <div style="border-top:1px dashed #ddd; margin-bottom:8px;"></div>
                     ${rows}
+                    ${payload.payment_method === 'gcash' ? `
+                    <div style="margin-top:10px;border-top:1px dashed #ddd;padding-top:10px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <span style="font-size:0.8rem;color:#1d4ed8;font-weight:700;">💙 GCash Online</span>
+                        <span style="font-size:0.74rem;background:#dbeafe;color:#1e40af;padding:2px 8px;border-radius:12px;font-weight:800;">Receipt Submitted (Pending Verification)</span>
+                      </div>
+                      ${payload.payment_ref ? `<div style="font-size:0.75rem;color:#475569;margin-top:4px;"><b>Ref No.:</b> ${escapeHTML(payload.payment_ref)}</div>` : ''}
+                    </div>` : ''}
                     ${payload.payment_method === 'partial' ? `
                     <div style="margin-top:10px;border-top:1px dashed #ddd;padding-top:10px;">
                       <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
@@ -11777,22 +12302,7 @@ function playGrantedSound() {
                 window._lastReceipt = { code, name, pickup, total, items: payload.items, source: 'Online' };
 
                 document.getElementById('success-modal').style.display = 'flex';
-
-                // ── Auto-show GCash QR after order is placed ──────────────
-                if (paymentMethod === 'gcash') {
-                    const _amt = payload.total.toFixed(2);
-                    // Keep the gcash-amount-display in sync (cart is now cleared)
-                    const _gcashEl = document.getElementById('gcash-amount-display');
-                    if (_gcashEl) _gcashEl.textContent = '₱' + _amt;
-                    setTimeout(function() {
-                        if (window._gcashOrderId) {
-                            _openPaymongoGCash(_amt, window._gcashOrderId, window._gcashOrderCode || '');
-                        } else {
-                            showGCashQR(_amt);
-                        }
-                    }, 450);
-                }
-                // ─────────────────────────────────────────────────────────
+                _resetGCashReceipt();
 
                 // Fade out the "Your Order" sidebar panel
                 const _sidebarEl = document.getElementById('sidebar');
@@ -12959,6 +13469,7 @@ function openEmpOrdDetail(o){
         <div id="eod-items"></div>
         <div style="font-size:0.68rem;font-weight:900;color:#557570;text-transform:uppercase;letter-spacing:1px;margin:12px 0 8px;">Order Details</div>
         <div id="eod-meta"></div>
+        <div id="eod-proof-wrap" style="display:none;margin-top:10px;"></div>
         <div style="background:linear-gradient(135deg,rgba(13,122,106,0.08),rgba(13,122,106,0.04));border:1.5px solid rgba(13,122,106,0.15);border-radius:12px;padding:12px 14px;margin-top:12px;display:flex;justify-content:space-between;align-items:center;">
           <span style="font-size:0.78rem;font-weight:800;color:#0A2925;">Total Amount</span>
           <span style="font-family:'Playfair Display',serif;font-size:1.2rem;font-weight:900;color:var(--teal-dark);" id="eod-total">₱0.00</span>
@@ -12993,12 +13504,122 @@ function openEmpOrdDetail(o){
     </div>`).join('');
   }else{itemsEl.innerHTML='<div style="color:#557570;font-size:0.81rem;font-weight:600;">No items found.</div>';}
   const metaEl=document.getElementById('eod-meta');
-  const mRows=[['Phone',o.phone],['Address',o.address],['Process Type',o.process_type],['Email',o.email]];
+  const payStatusTxt=(o.payment_method==='gcash'||o.has_payment_proof)
+    ?(o.payment_verified||o.is_paid?'💙 GCash Verified':(o.payment_proof_status==='rejected'?'❌ Receipt Rejected':'🧾 Pending Verification'))
+    :(o.partial_amount_paid>0?`Partial ₱${Number(o.partial_amount_paid).toFixed(2)}`:'Cash on Pickup');
+  const mRows=[['Payment',payStatusTxt],['Ref No.',o.payment_ref],['Phone',o.phone],['Address',o.address],['Process Type',o.process_type],['Email',o.email]];
   metaEl.innerHTML=mRows.filter(([,v])=>v&&String(v).trim()).map(([l,v])=>`<div class="emp-ord-detail-row"><span class="emp-ord-detail-lbl">${l}</span><span class="emp-ord-detail-val">${escapeHTML(String(v))}</span></div>`).join('')||'<div style="color:#557570;font-size:0.8rem;font-weight:600;padding:4px 0;">No extra details on file.</div>';
+  const proofWrap=document.getElementById('eod-proof-wrap');
+  if(proofWrap){
+    if(o.has_payment_proof){
+      proofWrap.style.display='block';
+      proofWrap.innerHTML=`<button type="button" onclick="closeEmpOrdDetail();openEmpProofModal(${o.id})" style="width:100%;padding:10px 14px;border-radius:11px;border:1.5px solid #93c5fd;background:#eff6ff;color:#1d4ed8;font-family:'Nunito',sans-serif;font-weight:800;font-size:0.82rem;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;"><i class="fas fa-receipt"></i> View &amp; Verify GCash Receipt Screenshot</button>`;
+    }else{
+      proofWrap.style.display='none';
+      proofWrap.innerHTML='';
+    }
+  }
   document.getElementById('eod-print-btn').onclick=()=>{closeEmpOrdDetail();if(typeof printOrderReceipt==='function')printOrderReceipt(o.id);};
   ov.classList.add('open');
 }
 function closeEmpOrdDetail(){const ov=document.getElementById('emp-ord-detail-overlay');if(ov)ov.classList.remove('open');}
+
+let _empProofOrderId = null;
+async function openEmpProofModal(orderId){
+  _empProofOrderId = orderId;
+  let ov = document.getElementById('emp-proof-overlay');
+  if(!ov){
+    ov = document.createElement('div');
+    ov.id = 'emp-proof-overlay';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:none;align-items:center;justify-content:center;padding:16px;';
+    ov.innerHTML = `<div style="background:#fff;border-radius:20px;max-width:460px;width:100%;max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,0.3);overflow-x:hidden;">
+      <div style="background:linear-gradient(135deg,#1a6fe8,#1552c4);color:#fff;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;">
+        <div>
+          <div style="font-size:0.7rem;font-weight:800;opacity:0.85;text-transform:uppercase;letter-spacing:0.8px;">GCash Payment Verification</div>
+          <div id="eprm-title" style="font-size:1.05rem;font-weight:900;">Order #—</div>
+        </div>
+        <button onclick="closeEmpProofModal()" style="background:rgba(255,255,255,0.18);border:none;color:#fff;width:30px;height:30px;border-radius:8px;cursor:pointer;font-size:1rem;">✕</button>
+      </div>
+      <div style="padding:18px 20px;">
+        <div id="eprm-meta" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:10px 14px;font-size:0.8rem;margin-bottom:12px;"></div>
+        <div id="eprm-img-wrap" style="text-align:center;margin-bottom:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px;">
+          <div id="eprm-loading" style="padding:30px;color:#64748b;font-weight:700;"><i class="fas fa-spinner fa-spin"></i> Loading screenshot…</div>
+          <img id="eprm-img" src="" alt="GCash Receipt" style="display:none;max-width:100%;max-height:340px;border-radius:10px;margin:0 auto;cursor:zoom-in;" onclick="window.open(this.src,'_blank')">
+          <div id="eprm-empty" style="display:none;padding:24px;color:#94a3b8;font-weight:700;">No receipt screenshot uploaded.</div>
+        </div>
+        <div style="margin-bottom:10px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">GCash Reference No. (confirm from screenshot)</label>
+          <input type="text" id="eprm-ref" maxlength="80" placeholder="e.g. 422455955" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.85rem;font-weight:700;box-sizing:border-box;">
+        </div>
+        <div style="margin-bottom:12px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">Rejection Reason (only if rejecting)</label>
+          <input type="text" id="eprm-reason" maxlength="300" placeholder="e.g. Wrong amount or blurry screenshot" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.82rem;box-sizing:border-box;">
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="eprm-reject-btn" onclick="submitEmpVerifyPayment('reject')" style="flex:1;padding:11px;border-radius:11px;border:1.5px solid #fecaca;background:#fef2f2;color:#dc2626;font-weight:800;font-size:0.84rem;cursor:pointer;">❌ Reject</button>
+          <button type="button" id="eprm-verify-btn" onclick="submitEmpVerifyPayment('verify')" style="flex:1.4;padding:11px;border-radius:11px;border:none;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-weight:900;font-size:0.86rem;cursor:pointer;box-shadow:0 4px 12px rgba(22,163,74,0.3);">✅ Verify &amp; Mark Paid</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener('click',function(e){if(e.target===ov)closeEmpProofModal();});
+  }
+  ov.style.display='flex';
+  document.getElementById('eprm-loading').style.display='block';
+  document.getElementById('eprm-img').style.display='none';
+  document.getElementById('eprm-empty').style.display='none';
+  document.getElementById('eprm-reason').value='';
+  try{
+    const r = await empFetch(`/api/orders/${orderId}/payment_proof`);
+    const d = r ? await r.json() : null;
+    if(!d){ closeEmpProofModal(); return; }
+    document.getElementById('eprm-title').textContent = `Order #${d.code} — ${d.name}`;
+    const stBadge = d.payment_verified ? '<span style="color:#16a34a;font-weight:900;">✓ Verified Paid</span>' : (d.latest && d.latest.status==='rejected' ? '<span style="color:#dc2626;font-weight:900;">✕ Rejected</span>' : '<span style="color:#1d4ed8;font-weight:900;">⏳ Pending Verification</span>');
+    document.getElementById('eprm-meta').innerHTML = `
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Expected Amount</span><strong style="color:#1d4ed8;font-size:0.95rem;">₱${Number(d.total||0).toFixed(2)}</strong></div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Status</span>${stBadge}</div>
+      ${d.latest && d.latest.created_at ? `<div style="display:flex;justify-content:space-between;"><span>Uploaded</span><span>${escapeHTML(d.latest.created_at)}</span></div>` : ''}`;
+    document.getElementById('eprm-ref').value = (d.latest && d.latest.reference_no) || d.payment_ref || '';
+    document.getElementById('eprm-loading').style.display='none';
+    if(d.exists && d.latest && d.latest.screenshot){
+      const img = document.getElementById('eprm-img');
+      img.src = d.latest.screenshot;
+      img.style.display='block';
+    }else{
+      document.getElementById('eprm-empty').style.display='block';
+    }
+  }catch(e){
+    document.getElementById('eprm-loading').style.display='none';
+    document.getElementById('eprm-empty').style.display='block';
+  }
+}
+function closeEmpProofModal(){const ov=document.getElementById('emp-proof-overlay');if(ov)ov.style.display='none';}
+async function submitEmpVerifyPayment(action){
+  if(!_empProofOrderId) return;
+  const ref = (document.getElementById('eprm-ref')?.value || '').trim();
+  const reason = (document.getElementById('eprm-reason')?.value || '').trim();
+  const vBtn = document.getElementById('eprm-verify-btn');
+  const rBtn = document.getElementById('eprm-reject-btn');
+  if(vBtn) vBtn.disabled = true;
+  if(rBtn) rBtn.disabled = true;
+  try{
+    const r = await empFetch(`/api/orders/${_empProofOrderId}/verify_payment`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action, reference_no:ref, reason})
+    });
+    if(r && r.ok){
+      showToast(action==='verify'?'✅ GCash payment verified!':'❌ GCash receipt rejected', action==='verify'?'success':'error');
+      closeEmpProofModal();
+      fetchOrders();
+    }else{
+      const err = r ? await r.json().catch(()=>({})) : {};
+      showToast(err.error || 'Action failed','error');
+    }
+  }catch(e){ showToast('Network error','error'); }
+  if(vBtn) vBtn.disabled = false;
+  if(rBtn) rBtn.disabled = false;
+}
 
 /* ── Row click → order detail modal ── */
 document.addEventListener('click',function(e){
@@ -17386,6 +18007,12 @@ async function loadOrderHistory(page){
           const bal=(o.total-o.partial_amount_paid).toFixed(2);
           return `<span style="background:rgba(124,58,237,0.12);color:#5b21b6;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;" title="Paid ₱${o.partial_amount_paid.toFixed(2)} online · ₱${bal} cash due"><i class="fas fa-code-branch" style="font-size:0.6rem;"></i> Partial ₱${o.partial_amount_paid.toFixed(2)}<br><span style="font-size:0.58rem;opacity:0.8;">+₱${bal} cash</span></span>`;
         }
+        if(o.payment_method==='gcash'||o.has_payment_proof){
+          if(o.payment_verified||o.is_paid) return `<button type="button" onclick="openAdmProofModal(${o.id})" style="border:none;cursor:pointer;background:rgba(39,174,96,0.15);color:#1a7a3c;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;"><i class="fas fa-check-circle" style="font-size:0.6rem;"></i> GCash Verified</button>`;
+          if(o.payment_proof_status==='rejected') return `<button type="button" onclick="openAdmProofModal(${o.id})" style="border:none;cursor:pointer;background:rgba(220,38,38,0.14);color:#991b1b;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;">❌ Receipt Rejected</button>`;
+          if(o.has_payment_proof) return `<button type="button" onclick="openAdmProofModal(${o.id})" style="border:1px solid #93c5fd;cursor:pointer;background:#dbeafe;color:#1d4ed8;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:900;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;">🧾 Verify GCash</button>`;
+          return `<span style="background:#fef3c7;color:#92400e;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;">⏳ GCash Pending</span>`;
+        }
         if(o.is_paid) return `<span style="background:rgba(39,174,96,0.15);color:#1a7a3c;padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;"><i class="fas fa-check-circle" style="font-size:0.6rem;"></i> E-Wallet Paid</span>`;
         return `<span style="background:rgba(120,120,120,0.1);color:var(--muted);padding:3px 9px;border-radius:20px;font-size:0.66rem;font-weight:800;white-space:nowrap;">Cash</span>`;
       })()}</td>
@@ -18511,9 +19138,15 @@ function renderLoCards(){
     if(o.requires_staff_confirm&&!o.staff_confirmed)fraudBadges+=`<span style="background:rgba(245,124,0,0.12);color:var(--orange);padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;"><i class="fas fa-lock" style="font-size:0.55rem;"></i> Needs Approval</span> `;
     if(o.prepayment_required&&!o.prepayment_collected)fraudBadges+=`<span style="background:rgba(123,79,46,0.12);color:var(--brown);padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;">💰 Fee</span> `;
     if(o.partial_amount_paid>0)fraudBadges+=`<span style="background:rgba(124,58,237,0.13);color:#5b21b6;padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;"><i class="fas fa-code-branch" style="font-size:0.55rem;"></i> Partial ₱${Number(o.partial_amount_paid).toFixed(2)}</span> `;
+    else if(o.payment_method==='gcash'||o.has_payment_proof){
+      if(o.payment_verified||o.is_paid)fraudBadges+=`<span style="background:rgba(39,174,96,0.13);color:var(--green);padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;"><i class="fas fa-check-circle" style="font-size:0.55rem;"></i> GCash Verified</span> `;
+      else if(o.payment_proof_status==='rejected')fraudBadges+=`<span style="background:rgba(192,57,43,0.12);color:var(--red);padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;">❌ Receipt Rejected</span> `;
+      else if(o.has_payment_proof)fraudBadges+=`<span style="background:#dbeafe;color:#1d4ed8;padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;">🧾 Verify GCash</span> `;
+    }
     else if(o.is_paid)fraudBadges+=`<span style="background:rgba(39,174,96,0.13);color:var(--green);padding:1px 6px;border-radius:6px;font-size:0.62rem;font-weight:900;display:inline-flex;align-items:center;gap:3px;"><i class="fas fa-check-circle" style="font-size:0.55rem;"></i> E-Wallet Paid</span> `;
-    // Approval / photo actions in footer
+    // Approval / receipt actions in footer
     let extraActions='';
+    if(o.has_payment_proof&&!o.payment_verified&&o.payment_proof_status!=='rejected')extraActions+=`<button class="btn-primary" style="padding:3px 8px;margin:0;font-size:0.68rem;white-space:nowrap;background:linear-gradient(135deg,#1a6fe8,#1552c4);" onclick="event.stopPropagation();openAdmProofModal(${o.id})">🧾 Verify GCash</button>`;
     if(o.requires_staff_confirm&&!o.staff_confirmed)extraActions+=`<button class="btn-primary" style="padding:3px 8px;margin:0;font-size:0.68rem;white-space:nowrap;" onclick="event.stopPropagation();staffConfirmOrder(${o.id}).then(()=>fetchLiveOrders())">✅ Approve</button>`;
 
     return`<div class="lo-card" style="animation-delay:${idx*0.04}s${o.is_flagged?';border:2px solid rgba(192,57,43,0.35);':''}" onclick="openOrdDetail(${JSON.stringify(o).replace(/"/g,'&quot;')})">
@@ -18845,15 +19478,21 @@ function openOrdDetail(o){
     </div>`).join('');
   }else{itemsEl.innerHTML='<div style="color:var(--muted);font-size:0.82rem;font-weight:600;">No items.</div>';}
   const metaEl=document.getElementById('ord-detail-meta');
+  const payStat=(o.payment_method==='gcash'||o.has_payment_proof)
+    ?(o.payment_verified||o.is_paid?'💙 GCash Verified':(o.payment_proof_status==='rejected'?'❌ Receipt Rejected':'🧾 Pending Verification'))
+    :(o.partial_amount_paid>0?`Partial ₱${Number(o.partial_amount_paid).toFixed(2)}`:'Cash on Pickup');
   const rows=[
     ['Status',o.status||'—'],
+    ['Payment',payStat],
+    ['Ref No.',o.payment_ref||'—'],
     ['Pick-up Time',o.pickup_time||'Walk-In'],
     ['Phone',o.phone||'—'],
     ['Address',o.address||'—'],
     ['Total','₱'+Number(o.total||0).toFixed(2)],
     ['Process Type',o.process_type||'—'],
   ];
-  metaEl.innerHTML=rows.filter(([l,v])=>v&&v!=='—').map(([l,v])=>`<div class="ord-detail-row"><span class="ord-detail-lbl">${l}</span><span class="ord-detail-val">${escapeHTML(String(v))}</span></div>`).join('');
+  metaEl.innerHTML=rows.filter(([l,v])=>v&&v!=='—').map(([l,v])=>`<div class="ord-detail-row"><span class="ord-detail-lbl">${l}</span><span class="ord-detail-val">${escapeHTML(String(v))}</span></div>`).join('')
+    + (o.has_payment_proof ? `<div style="margin-top:10px;"><button type="button" onclick="closeOrdDetail();openAdmProofModal(${o.id})" style="width:100%;padding:10px;border-radius:10px;border:1.5px solid #93c5fd;background:#eff6ff;color:#1d4ed8;font-weight:800;font-size:0.8rem;cursor:pointer;">🧾 View &amp; Verify GCash Receipt Screenshot</button></div>` : '');
   const printBtn=document.getElementById('ord-detail-print-btn');
   if(printBtn)printBtn.onclick=()=>{closeOrdDetail();if(typeof printOrderReceipt==='function')printOrderReceipt(o.id);};
   const overlay=document.getElementById('ord-detail-overlay');
@@ -18861,6 +19500,104 @@ function openOrdDetail(o){
 }
 function closeOrdDetail(){document.getElementById('ord-detail-overlay').classList.remove('open');}
 document.getElementById('ord-detail-overlay').addEventListener('click',function(e){if(e.target===this)closeOrdDetail();});
+
+let _admProofOrderId = null;
+async function openAdmProofModal(orderId){
+  _admProofOrderId = orderId;
+  let ov = document.getElementById('adm-proof-overlay');
+  if(!ov){
+    ov = document.createElement('div');
+    ov.id = 'adm-proof-overlay';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:none;align-items:center;justify-content:center;padding:16px;';
+    ov.innerHTML = `<div style="background:#fff;border-radius:20px;max-width:460px;width:100%;max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,0.3);overflow-x:hidden;">
+      <div style="background:linear-gradient(135deg,#1a6fe8,#1552c4);color:#fff;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;">
+        <div>
+          <div style="font-size:0.7rem;font-weight:800;opacity:0.85;text-transform:uppercase;letter-spacing:0.8px;">GCash Payment Verification</div>
+          <div id="aprm-title" style="font-size:1.05rem;font-weight:900;">Order #—</div>
+        </div>
+        <button onclick="closeAdmProofModal()" style="background:rgba(255,255,255,0.18);border:none;color:#fff;width:30px;height:30px;border-radius:8px;cursor:pointer;font-size:1rem;">✕</button>
+      </div>
+      <div style="padding:18px 20px;">
+        <div id="aprm-meta" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:10px 14px;font-size:0.8rem;margin-bottom:12px;"></div>
+        <div style="text-align:center;margin-bottom:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px;">
+          <div id="aprm-loading" style="padding:30px;color:#64748b;font-weight:700;"><i class="fas fa-spinner fa-spin"></i> Loading screenshot…</div>
+          <img id="aprm-img" src="" alt="GCash Receipt" style="display:none;max-width:100%;max-height:340px;border-radius:10px;margin:0 auto;cursor:zoom-in;" onclick="window.open(this.src,'_blank')">
+          <div id="aprm-empty" style="display:none;padding:24px;color:#94a3b8;font-weight:700;">No receipt screenshot uploaded.</div>
+        </div>
+        <div style="margin-bottom:10px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">GCash Reference No. (confirm from screenshot)</label>
+          <input type="text" id="aprm-ref" maxlength="80" placeholder="e.g. 422455955" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.85rem;font-weight:700;box-sizing:border-box;">
+        </div>
+        <div style="margin-bottom:12px;">
+          <label style="display:block;font-size:0.72rem;font-weight:800;color:#475569;margin-bottom:4px;">Rejection Reason (only if rejecting)</label>
+          <input type="text" id="aprm-reason" maxlength="300" placeholder="e.g. Wrong amount or blurry screenshot" style="width:100%;padding:9px 11px;border:1.5px solid #cbd5e1;border-radius:10px;font-size:0.82rem;box-sizing:border-box;">
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="aprm-reject-btn" onclick="submitAdmVerifyPayment('reject')" style="flex:1;padding:11px;border-radius:11px;border:1.5px solid #fecaca;background:#fef2f2;color:#dc2626;font-weight:800;font-size:0.84rem;cursor:pointer;">❌ Reject</button>
+          <button type="button" id="aprm-verify-btn" onclick="submitAdmVerifyPayment('verify')" style="flex:1.4;padding:11px;border-radius:11px;border:none;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-weight:900;font-size:0.86rem;cursor:pointer;box-shadow:0 4px 12px rgba(22,163,74,0.3);">✅ Verify &amp; Mark Paid</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener('click',function(e){if(e.target===ov)closeAdmProofModal();});
+  }
+  ov.style.display='flex';
+  document.getElementById('aprm-loading').style.display='block';
+  document.getElementById('aprm-img').style.display='none';
+  document.getElementById('aprm-empty').style.display='none';
+  document.getElementById('aprm-reason').value='';
+  try{
+    const r = await apiFetch(`/api/orders/${orderId}/payment_proof`);
+    const d = r ? await r.json() : null;
+    if(!d){ closeAdmProofModal(); return; }
+    document.getElementById('aprm-title').textContent = `Order #${d.code} — ${d.name}`;
+    const stBadge = d.payment_verified ? '<span style="color:#16a34a;font-weight:900;">✓ Verified Paid</span>' : (d.latest && d.latest.status==='rejected' ? '<span style="color:#dc2626;font-weight:900;">✕ Rejected</span>' : '<span style="color:#1d4ed8;font-weight:900;">⏳ Pending Verification</span>');
+    document.getElementById('aprm-meta').innerHTML = `
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Expected Amount</span><strong style="color:#1d4ed8;font-size:0.95rem;">₱${Number(d.total||0).toFixed(2)}</strong></div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span>Status</span>${stBadge}</div>
+      ${d.latest && d.latest.created_at ? `<div style="display:flex;justify-content:space-between;"><span>Uploaded</span><span>${escapeHTML(d.latest.created_at)}</span></div>` : ''}`;
+    document.getElementById('aprm-ref').value = (d.latest && d.latest.reference_no) || d.payment_ref || '';
+    document.getElementById('aprm-loading').style.display='none';
+    if(d.exists && d.latest && d.latest.screenshot){
+      const img = document.getElementById('aprm-img');
+      img.src = d.latest.screenshot;
+      img.style.display='block';
+    }else{
+      document.getElementById('aprm-empty').style.display='block';
+    }
+  }catch(e){
+    document.getElementById('aprm-loading').style.display='none';
+    document.getElementById('aprm-empty').style.display='block';
+  }
+}
+function closeAdmProofModal(){const ov=document.getElementById('adm-proof-overlay');if(ov)ov.style.display='none';}
+async function submitAdmVerifyPayment(action){
+  if(!_admProofOrderId) return;
+  const ref = (document.getElementById('aprm-ref')?.value || '').trim();
+  const reason = (document.getElementById('aprm-reason')?.value || '').trim();
+  const vBtn = document.getElementById('aprm-verify-btn');
+  const rBtn = document.getElementById('aprm-reject-btn');
+  if(vBtn) vBtn.disabled = true;
+  if(rBtn) rBtn.disabled = true;
+  try{
+    const r = await apiFetch(`/api/orders/${_admProofOrderId}/verify_payment`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action, reference_no:ref, reason})
+    });
+    if(r && r.ok){
+      showToast(action==='verify'?'✅ GCash payment verified!':'❌ GCash receipt rejected', action==='verify'?'success':'error');
+      closeAdmProofModal();
+      if(typeof fetchLiveOrders==='function') fetchLiveOrders();
+      if(typeof loadOrderHistory==='function' && document.getElementById('oh-tbody')) loadOrderHistory(typeof ohPage!=='undefined'?ohPage:1);
+    }else{
+      const err = r ? await r.json().catch(()=>({})) : {};
+      showToast(err.error || 'Action failed','error');
+    }
+  }catch(e){ showToast('Network error','error'); }
+  if(vBtn) vBtn.disabled = false;
+  if(rBtn) rBtn.disabled = false;
+}
 
 /* ══ ADD INGREDIENT MODAL ══ */
 let _ingUnit='g';
@@ -21342,6 +22079,20 @@ def reserve_blend():
         if payment_method not in VALID_PAYMENT_METHODS:
             payment_method = 'gcash'
 
+        payment_ref = (data.get('payment_ref') or '').strip()[:80]
+        receipt_screenshot = (data.get('receipt_screenshot') or '').strip()
+
+        # Online payment requires a valid receipt screenshot unless cash on pickup
+        requires_receipt = payment_method in ('gcash', 'maya', 'paypal', 'partial')
+        if requires_receipt:
+            ok_img, img_res = _validate_receipt_screenshot(receipt_screenshot)
+            if not ok_img:
+                return jsonify({
+                    "status": "validation_error",
+                    "message": img_res,
+                }), 400
+            receipt_screenshot = img_res
+
         # Partial payment: customer sends part online, pays remainder in cash at pickup
         partial_amount = 0.0
         partial_wallet = ''
@@ -21355,10 +22106,7 @@ def reserve_blend():
                 return jsonify({"status": "error",
                     "message": "Invalid partial amount. It must be greater than ₱0 and less than the order total."}), 400
 
-        # Determine paid status:
-        # gcash/maya = fully paid online | partial = partially paid (not fully paid) | cash = unpaid
-        is_paid_online = payment_method in ('gcash', 'maya', 'paypal')
-
+        # Online payments stay unverified (is_paid=False) until staff verifies the receipt screenshot
         new_res = Reservation(  # type: ignore[call-arg]
             patron_name=name,
             patron_email=email,
@@ -21368,8 +22116,10 @@ def reserve_blend():
             order_source="Online",
             status=initial_status,
             patron_address=data.get('address',''),
-            is_paid=is_paid_online,       # True for full GCash/Maya; False for cash or partial
+            is_paid=False,
             partial_amount_paid=partial_amount if payment_method == 'partial' else 0.0,
+            payment_method=payment_method,
+            payment_ref=payment_ref,
             user_agent=request.headers.get('User-Agent','')[:300],
             ip_address=get_client_ip()
         )
@@ -21390,6 +22140,17 @@ def reserve_blend():
 
         # ── Create OrderMeta & update reputation ──────────────────────────
         meta = build_order_meta(new_res.id, flags, total, email)
+        if requires_receipt and receipt_screenshot:
+            proof = OrderPaymentProof(  # type: ignore[call-arg]
+                reservation_id=new_res.id,
+                payment_method=partial_wallet if payment_method == 'partial' else payment_method,
+                reference_no=payment_ref,
+                screenshot_data=receipt_screenshot,
+                status='pending',
+            )
+            db.session.add(proof)
+            meta.has_payment_proof = True
+            meta.payment_verified = False
 
         db.session.commit()
 
@@ -21397,8 +22158,18 @@ def reserve_blend():
             'code': new_res.reservation_code,
             'name': name,
             'total': total,
-            'flags': flags
+            'flags': flags,
+            'payment_method': payment_method,
+            'has_payment_proof': bool(requires_receipt and receipt_screenshot),
         })
+
+        if requires_receipt:
+            log_audit(
+                "GCash Receipt Uploaded",
+                f"Order {new_res.reservation_code}: ₱{total:.2f} via {payment_method.upper()}"
+                + (f" (Ref: {payment_ref})" if payment_ref else "")
+                + " — awaiting staff verification",
+            )
 
         # Invalidate the OTP session token so it cannot be reused for another order
         session.pop('otp_verified_phone', None)
@@ -21834,15 +22605,37 @@ def customer_order_status():
     orders = Reservation.query.filter(Reservation.reservation_code.in_(codes)).all()
     return jsonify([{'code': o.reservation_code, 'status': o.status, 'cancel_reason': o.cancel_reason or ''} for o in orders])
 
+def _validate_receipt_screenshot(raw_data: str):
+    """Validate a base64 image data URL for an online payment receipt screenshot."""
+    import base64
+    if not raw_data or not isinstance(raw_data, str):
+        return False, "Please upload a screenshot of your GCash receipt to verify your online payment."
+    m = re.match(r'^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$', raw_data.strip())
+    if not m:
+        return False, "Invalid receipt screenshot format. Please upload a PNG, JPG, or WEBP image."
+    b64_part = re.sub(r'\s+', '', m.group(2))
+    try:
+        decoded = base64.b64decode(b64_part, validate=True)
+    except Exception:
+        return False, "Corrupted receipt image. Please upload your screenshot again."
+    if len(decoded) < 100:
+        return False, "Receipt screenshot is too small or empty. Please upload a valid screenshot."
+    if len(decoded) > 5 * 1024 * 1024:
+        return False, "Receipt screenshot must be smaller than 5 MB."
+    return True, f"data:image/{m.group(1)};base64,{b64_part}"
+
+
 @app.route('/api/customer/update_order', methods=['POST'])
 def customer_update_order():
     """Append new items to an existing order (customer-facing, permission-gated)."""
     data = request.get_json(force=True, silent=True) or {}
     code           = data.get('code', '').strip().upper()
     items          = data.get('items', [])
-    payment_method = data.get('payment_method', '').strip() or 'gcash'
-    partial_wallet = data.get('partial_wallet', '').strip()
+    payment_method = data.get('payment_method', '').strip().lower() or 'gcash'
+    partial_wallet = data.get('partial_wallet', '').strip().lower()
     partial_amount = float(data.get('partial_amount', 0) or 0)
+    payment_ref    = (data.get('payment_ref') or '').strip()[:80]
+    receipt_ss     = (data.get('receipt_screenshot') or '').strip()
     if not code:
         return jsonify({'error': 'No order code provided'}), 400
     if not items:
@@ -21852,6 +22645,11 @@ def customer_update_order():
         return jsonify({'error': 'Order not found'}), 404
     if order.status in ('Completed', 'Cancelled'):
         return jsonify({'error': 'This order can no longer be modified'}), 400
+    if payment_method == 'gcash':
+        ok_img, img_res = _validate_receipt_screenshot(receipt_ss)
+        if not ok_img:
+            return jsonify({'error': img_res}), 400
+        receipt_ss = img_res
     try:
         added_total = 0.0
         for i in items:
@@ -21868,6 +22666,25 @@ def customer_update_order():
             db.session.add(inf)
             added_total += float(i.get('price', 0))
         order.total_investment += added_total
+        if payment_method == 'gcash' and receipt_ss:
+            proof = OrderPaymentProof(  # type: ignore[call-arg]
+                reservation_id=order.id,
+                payment_method='gcash',
+                reference_no=payment_ref,
+                screenshot_data=receipt_ss,
+                status='pending',
+            )
+            db.session.add(proof)
+            order.is_paid = False
+            if payment_ref:
+                order.payment_ref = payment_ref
+            meta = OrderMeta.query.filter_by(reservation_id=order.id).first()
+            if not meta:
+                meta = OrderMeta(reservation_id=order.id)  # type: ignore[call-arg]
+                db.session.add(meta)
+            meta.has_payment_proof = True
+            meta.payment_verified = False
+            meta.payment_rejected_reason = ''
         db.session.commit()
         # Build payment note for staff
         pay_note = payment_method.title()
@@ -22027,6 +22844,8 @@ def customer_order_detail():
         }
         for i in order.infusions
     ]
+    meta = OrderMeta.query.filter_by(reservation_id=order.id).first()
+    latest_proof = OrderPaymentProof.query.filter_by(reservation_id=order.id).order_by(OrderPaymentProof.id.desc()).first()
     return jsonify({
         'code': order.reservation_code,
         'name': order.patron_name,
@@ -22034,8 +22853,61 @@ def customer_order_detail():
         'total': order.total_investment,
         'status': order.status,
         'cancel_reason': order.cancel_reason or '',
+        'payment_method': getattr(order, 'payment_method', 'cash') or 'cash',
+        'payment_ref': getattr(order, 'payment_ref', '') or '',
+        'is_paid': bool(getattr(order, 'is_paid', False)),
+        'has_payment_proof': bool(meta.has_payment_proof) if meta else bool(latest_proof),
+        'payment_verified': bool(meta.payment_verified) if meta else bool(getattr(order, 'is_paid', False)),
+        'payment_proof_status': latest_proof.status if latest_proof else '',
+        'payment_rejected_reason': (meta.payment_rejected_reason if meta else '') or (latest_proof.review_note if latest_proof and latest_proof.status == 'rejected' else ''),
         'items': items
     })
+
+
+@app.route('/api/customer/upload_payment_proof', methods=['POST'])
+def customer_upload_payment_proof():
+    """Allow a customer to submit or re-upload a GCash receipt screenshot for an existing order."""
+    data = request.get_json(force=True, silent=True) or {}
+    code = (data.get('code') or '').strip().upper()
+    reference_no = (data.get('reference_no') or '').strip()[:80]
+    receipt_ss = (data.get('receipt_screenshot') or '').strip()
+    if not code:
+        return jsonify({'error': 'Order code is required.'}), 400
+    order = Reservation.query.filter_by(reservation_code=code).first()
+    if not order:
+        return jsonify({'error': 'Order not found.'}), 404
+    if order.status in ('Completed', 'Cancelled'):
+        return jsonify({'error': 'This order is already closed.'}), 400
+    ok_img, img_res = _validate_receipt_screenshot(receipt_ss)
+    if not ok_img:
+        return jsonify({'error': img_res}), 400
+    try:
+        proof = OrderPaymentProof(  # type: ignore[call-arg]
+            reservation_id=order.id,
+            payment_method=getattr(order, 'payment_method', 'gcash') or 'gcash',
+            reference_no=reference_no,
+            screenshot_data=img_res,
+            status='pending',
+        )
+        db.session.add(proof)
+        order.payment_method = getattr(order, 'payment_method', None) or 'gcash'
+        if reference_no:
+            order.payment_ref = reference_no
+        order.is_paid = False
+        meta = OrderMeta.query.filter_by(reservation_id=order.id).first()
+        if not meta:
+            meta = OrderMeta(reservation_id=order.id)  # type: ignore[call-arg]
+            db.session.add(meta)
+        meta.has_payment_proof = True
+        meta.payment_verified = False
+        meta.payment_rejected_reason = ''
+        db.session.commit()
+        push_event('order_status', {'id': order.id, 'status': order.status, 'has_payment_proof': True})
+        log_audit("GCash Receipt Re-uploaded", f"Order {order.reservation_code}: new receipt submitted (Ref: {reference_no or 'N/A'})")
+        return jsonify({'status': 'success'})
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/api/orders/<int:order_id>/status', methods=['PUT'])
 def update_order_status(order_id):
@@ -22247,11 +23119,19 @@ def api_orders():
                 meta = OrderMeta.query.filter_by(reservation_id=r.id).first()
             except Exception:
                 meta = None
-            # Safely read is_paid: fall back to order_source check if column missing
             try:
-                is_paid_val = r.is_paid
+                latest_proof = OrderPaymentProof.query.filter_by(reservation_id=r.id).order_by(OrderPaymentProof.id.desc()).first()
             except Exception:
-                is_paid_val = (r.order_source == 'Online')
+                latest_proof = None
+            # Safely read is_paid
+            try:
+                is_paid_val = bool(r.is_paid)
+            except Exception:
+                is_paid_val = False
+            pay_method = (getattr(r, 'payment_method', None) or ('gcash' if latest_proof else 'cash'))
+            has_proof = bool(getattr(meta, 'has_payment_proof', False)) or bool(latest_proof)
+            pay_verified = bool(getattr(meta, 'payment_verified', False)) or is_paid_val
+            proof_status = latest_proof.status if latest_proof else ('verified' if pay_verified and pay_method == 'gcash' else '')
             return {
                 'id': r.id,
                 'code': r.reservation_code,
@@ -22276,8 +23156,15 @@ def api_orders():
                 'prepayment_amount':        meta.prepayment_amount if meta else 0.0,
                 'prepayment_collected':     meta.prepayment_collected if meta else False,
                 'is_paid':                  is_paid_val,
-                'partial_amount_paid':       float(r.partial_amount_paid or 0.0),
+                'partial_amount_paid':      float(r.partial_amount_paid or 0.0),
                 'has_pickup_photo':         meta.has_pickup_photo if meta else False,
+                # ── GCash / online payment receipt verification ──
+                'payment_method':           pay_method,
+                'payment_ref':              getattr(r, 'payment_ref', '') or (latest_proof.reference_no if latest_proof else ''),
+                'has_payment_proof':        has_proof,
+                'payment_verified':         pay_verified,
+                'payment_proof_status':     proof_status,
+                'payment_rejected_reason':  (getattr(meta, 'payment_rejected_reason', '') or '') if meta else '',
             }
         orders_list = []
         for r in res:
@@ -22446,9 +23333,15 @@ def order_history():
         orders = query.order_by(Reservation.created_at.desc()).offset((page - 1) * per_page).limit(per_page).all()
         def _safe_row(o):
             try:
-                is_paid_val = o.is_paid
+                is_paid_val = bool(o.is_paid)
             except Exception:
-                is_paid_val = (o.order_source == "Online")
+                is_paid_val = False
+            try:
+                meta = OrderMeta.query.filter_by(reservation_id=o.id).first()
+                latest_proof = OrderPaymentProof.query.filter_by(reservation_id=o.id).order_by(OrderPaymentProof.id.desc()).first()
+            except Exception:
+                meta = None
+                latest_proof = None
             return {
                 "id": o.id, "code": o.reservation_code, "name": o.patron_name or '',
                 "total": o.total_investment or 0.0, "status": o.status or '', "source": o.order_source or '',
@@ -22457,7 +23350,13 @@ def order_history():
                 "date": o.created_at.strftime('%b %d, %Y') if o.created_at else '',
                 "time": o.created_at.strftime('%I:%M %p') if o.created_at else '',
                 "items": [i.foundation for i in o.infusions],
-                "is_paid": is_paid_val
+                "is_paid": is_paid_val,
+                "partial_amount_paid": float(getattr(o, 'partial_amount_paid', 0.0) or 0.0),
+                "payment_method": getattr(o, 'payment_method', 'cash') or 'cash',
+                "payment_ref": getattr(o, 'payment_ref', '') or '',
+                "has_payment_proof": bool(getattr(meta, 'has_payment_proof', False)) or bool(latest_proof),
+                "payment_verified": bool(getattr(meta, 'payment_verified', False)) or is_paid_val,
+                "payment_proof_status": latest_proof.status if latest_proof else '',
             }
         return jsonify({
             "total": total, "page": page, "per_page": per_page,
@@ -22466,6 +23365,97 @@ def order_history():
     except Exception as e:
         print(f"order_history error: {e}")
         return jsonify({"error": str(e), "total": 0, "page": 1, "per_page": 20, "orders": []}), 500
+
+
+@app.route('/api/orders/<int:order_id>/payment_proof', methods=['GET'])
+def get_order_payment_proof(order_id):
+    """Fetch uploaded GCash/online payment receipt screenshot(s) for staff or admin review."""
+    if not session.get('is_admin') and not session.get('is_employee'):
+        return jsonify({"error": "Unauthorized"}), 403
+    order = Reservation.query.get_or_404(order_id)
+    meta = OrderMeta.query.filter_by(reservation_id=order_id).first()
+    proofs = OrderPaymentProof.query.filter_by(reservation_id=order_id).order_by(OrderPaymentProof.id.desc()).all()
+    latest = proofs[0] if proofs else None
+    return jsonify({
+        "order_id": order.id,
+        "code": order.reservation_code,
+        "name": order.patron_name,
+        "email": order.patron_email or '',
+        "phone": order.patron_phone or '',
+        "total": float(order.total_investment or 0.0),
+        "partial_amount_paid": float(getattr(order, 'partial_amount_paid', 0.0) or 0.0),
+        "payment_method": getattr(order, 'payment_method', 'cash') or 'cash',
+        "payment_ref": getattr(order, 'payment_ref', '') or '',
+        "is_paid": bool(order.is_paid),
+        "payment_verified": bool(meta.payment_verified) if meta else bool(order.is_paid),
+        "exists": bool(latest),
+        "latest": {
+            "id": latest.id,
+            "payment_method": latest.payment_method,
+            "reference_no": latest.reference_no or '',
+            "screenshot": latest.screenshot_data,
+            "status": latest.status,
+            "reviewed_by": latest.reviewed_by or '',
+            "review_note": latest.review_note or '',
+            "created_at": latest.created_at.strftime('%b %d, %Y %I:%M %p') if latest.created_at else '',
+        } if latest else None,
+        "history_count": len(proofs),
+    })
+
+
+@app.route('/api/orders/<int:order_id>/verify_payment', methods=['POST'])
+def verify_order_payment(order_id):
+    """Staff or Admin verifies or rejects a customer's GCash receipt screenshot."""
+    if not session.get('is_admin') and not session.get('is_employee'):
+        return jsonify({"error": "Unauthorized"}), 403
+    order = Reservation.query.get_or_404(order_id)
+    data = request.get_json(force=True, silent=True) or {}
+    action = (data.get('action') or '').strip().lower()
+    reason = (data.get('reason') or '').strip()[:300]
+    ref_no = (data.get('reference_no') or '').strip()[:80]
+    if action not in ('verify', 'reject'):
+        return jsonify({"error": "Invalid action. Use 'verify' or 'reject'."}), 400
+    reviewer = 'Admin' if session.get('is_admin') else 'Employee'
+    meta = OrderMeta.query.filter_by(reservation_id=order_id).first()
+    if not meta:
+        meta = OrderMeta(reservation_id=order_id)  # type: ignore[call-arg]
+        db.session.add(meta)
+    latest = OrderPaymentProof.query.filter_by(reservation_id=order_id).order_by(OrderPaymentProof.id.desc()).first()
+
+    if action == 'verify':
+        if ref_no:
+            order.payment_ref = ref_no
+            if latest:
+                latest.reference_no = ref_no
+        if latest:
+            latest.status = 'verified'
+            latest.reviewed_by = reviewer
+            latest.review_note = reason or 'Verified against GCash receipt screenshot'
+        order.is_paid = True
+        meta.payment_verified = True
+        meta.payment_verified_by = reviewer
+        meta.payment_rejected_reason = ''
+        if meta.prepayment_required:
+            meta.prepayment_collected = True
+        db.session.commit()
+        push_event('order_status', {'id': order.id, 'status': order.status, 'payment_verified': True})
+        log_audit("GCash Payment Verified", f"Order {order.reservation_code}: ₱{order.total_investment:.2f} verified by {reviewer}" + (f" (Ref: {order.payment_ref})" if order.payment_ref else ""))
+        return jsonify({"status": "verified", "is_paid": True, "payment_ref": order.payment_ref or ''})
+    else:
+        if not reason:
+            reason = "Receipt screenshot could not be verified. Please re-upload a clear GCash receipt."
+        if latest:
+            latest.status = 'rejected'
+            latest.reviewed_by = reviewer
+            latest.review_note = reason
+        order.is_paid = False
+        meta.payment_verified = False
+        meta.payment_verified_by = reviewer
+        meta.payment_rejected_reason = reason
+        db.session.commit()
+        push_event('order_status', {'id': order.id, 'status': order.status, 'payment_verified': False, 'payment_rejected': True})
+        log_audit("GCash Payment Rejected", f"Order {order.reservation_code}: rejected by {reviewer} — {reason}")
+        return jsonify({"status": "rejected", "is_paid": False, "reason": reason})
 
 @app.route('/api/expenses', methods=['POST'])
 def add_expense():
@@ -23128,6 +24118,7 @@ def _initialize_db():
         ("item_availability_queries", "CREATE TABLE IF NOT EXISTS item_availability_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, reservation_id INTEGER NOT NULL REFERENCES reservations(id), order_code VARCHAR(20) NOT NULL, unavailable_items TEXT DEFAULT \'[]\', reason VARCHAR(100) DEFAULT \'Out of Stock\', customer_decision VARCHAR(20), created_at DATETIME)"),
         ("quick_checklists", "CREATE TABLE IF NOT EXISTS quick_checklists (id INTEGER PRIMARY KEY AUTOINCREMENT, task_name VARCHAR(150) NOT NULL, checklist_type VARCHAR(20) DEFAULT \'opening\', is_active BOOLEAN DEFAULT 1, display_order INTEGER DEFAULT 0, created_at DATETIME)"),
         ("order_pickup_photos", "CREATE TABLE IF NOT EXISTS order_pickup_photos (id INTEGER PRIMARY KEY AUTOINCREMENT, reservation_id INTEGER NOT NULL REFERENCES reservations(id), photo_data TEXT NOT NULL, taken_by VARCHAR(50) DEFAULT \'Staff\', created_at DATETIME)"),
+        ("order_payment_proofs", "CREATE TABLE IF NOT EXISTS order_payment_proofs (id INTEGER PRIMARY KEY AUTOINCREMENT, reservation_id INTEGER NOT NULL REFERENCES reservations(id), payment_method VARCHAR(30) NOT NULL DEFAULT \'gcash\', reference_no VARCHAR(80) DEFAULT \'\', screenshot_data TEXT NOT NULL, status VARCHAR(30) NOT NULL DEFAULT \'pending\', reviewed_by VARCHAR(60) DEFAULT \'\', review_note VARCHAR(300) DEFAULT \'\', created_at DATETIME)"),
     ]
     for _tname, _ddl in _critical:
         try:
@@ -23238,11 +24229,17 @@ def _ensure_schema():
     all_ok &= _add_col("order_meta", "prepayment_amount",           "DOUBLE PRECISION DEFAULT 0.0",   "DOUBLE PRECISION DEFAULT 0.0")
     all_ok &= _add_col("order_meta", "prepayment_collected",        "BOOLEAN NOT NULL DEFAULT 0",     "BOOLEAN NOT NULL DEFAULT FALSE")
     all_ok &= _add_col("order_meta", "has_pickup_photo",            "BOOLEAN NOT NULL DEFAULT 0",     "BOOLEAN NOT NULL DEFAULT FALSE")
+    all_ok &= _add_col("order_meta", "has_payment_proof",           "BOOLEAN NOT NULL DEFAULT 0",     "BOOLEAN NOT NULL DEFAULT FALSE")
+    all_ok &= _add_col("order_meta", "payment_verified",            "BOOLEAN NOT NULL DEFAULT 0",     "BOOLEAN NOT NULL DEFAULT FALSE")
+    all_ok &= _add_col("order_meta", "payment_verified_by",         "VARCHAR(60)  DEFAULT ''")
+    all_ok &= _add_col("order_meta", "payment_rejected_reason",     "VARCHAR(300) DEFAULT ''")
     all_ok &= _add_col("order_meta", "prev_status",                 "VARCHAR(50)  DEFAULT ''")
     all_ok &= _add_col("order_meta", "paymongo_source_id",          "VARCHAR(100) DEFAULT ''")
 
-    # reservations — partial_amount_paid added later
+    # reservations — partial_amount_paid & online payment fields
     all_ok &= _add_col("reservations", "partial_amount_paid", "DOUBLE PRECISION DEFAULT 0.0")
+    all_ok &= _add_col("reservations", "payment_method",      "VARCHAR(30) DEFAULT 'cash'")
+    all_ok &= _add_col("reservations", "payment_ref",         "VARCHAR(80) DEFAULT ''")
 
     # phone_otps — code column was VARCHAR(6) but HMAC-SHA256 digest is 64 hex chars.
     # SQLite cannot ALTER COLUMN width, so we recreate the table if the column is too narrow.
@@ -23693,6 +24690,18 @@ if not _IS_VERCEL:
                     reservation_id INTEGER NOT NULL REFERENCES reservations(id),
                     photo_data TEXT NOT NULL,
                     taken_by VARCHAR(50) DEFAULT 'Staff',
+                    created_at DATETIME
+                )"""),
+            ("order_payment_proofs", """
+                CREATE TABLE IF NOT EXISTS order_payment_proofs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reservation_id INTEGER NOT NULL REFERENCES reservations(id),
+                    payment_method VARCHAR(30) NOT NULL DEFAULT 'gcash',
+                    reference_no VARCHAR(80) DEFAULT '',
+                    screenshot_data TEXT NOT NULL,
+                    status VARCHAR(30) NOT NULL DEFAULT 'pending',
+                    reviewed_by VARCHAR(60) DEFAULT '',
+                    review_note VARCHAR(300) DEFAULT '',
                     created_at DATETIME
                 )"""),
             ("failed_login_attempts", """
@@ -25609,8 +26618,14 @@ def dev_force_migrate():
     # audit_logs ip_address column (new — tracks device IP per event)
     run_alter("audit_logs", "ip_address", "VARCHAR(60) DEFAULT ''")
 
-    # order_meta PayMongo GCash integration column
+    # order_meta PayMongo GCash & payment verification columns
     run_alter("order_meta", "paymongo_source_id", "VARCHAR(100) DEFAULT ''")
+    run_alter("order_meta", "has_payment_proof", "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT FALSE")
+    run_alter("order_meta", "payment_verified", "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT FALSE")
+    run_alter("order_meta", "payment_verified_by", "VARCHAR(60) DEFAULT ''")
+    run_alter("order_meta", "payment_rejected_reason", "VARCHAR(300) DEFAULT ''")
+    run_alter("reservations", "payment_method", "VARCHAR(30) DEFAULT 'cash'")
+    run_alter("reservations", "payment_ref", "VARCHAR(80) DEFAULT ''")
 
     # checklist_completions table is created by db.create_all() below
 
